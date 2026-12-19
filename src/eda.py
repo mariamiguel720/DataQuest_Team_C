@@ -1,4 +1,4 @@
-"""Descriptive calculations shared by the app's data exploration tab and notebooks/EDA_analise.ipynb.
+"""Descriptive calculations shared by the app's data exploration tab and notebooks/EDA_analysis.ipynb.
 
 Every function takes the sales lines in artifacts/eda.pkl (or a filtered part of them) and returns
 a table or a number. No charts and no Streamlit here, so both places show the same figures.

@@ -38,7 +38,7 @@ app/streamlit_app.py   summary, data exploration, performance and Test 1, simula
 app/explore.py         data exploration tab
 app/i18n.py            EN / PT / FR / AR strings
 app/theme.py, brand.py themes, chart styling, ArteDrink concept mark
-notebooks/             EDA_dados (what the data is) and EDA_analise (what it says), in Portuguese
+notebooks/             EDA_data (what the data is) and EDA_analysis (what it says)
 artifacts/             trained model and precomputed results (rebuilt by model.py)
 ```
 
