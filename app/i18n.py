@@ -1588,22 +1588,16 @@ S = {
         "أسابيع عادية",
     ),
     "occ_note": (
-        "The period applies to the first 4 weeks of the promotion.",
-        "A época aplica-se às primeiras 4 semanas da promoção.",
-        "La période s'applique aux 4 premières semaines de la promotion.",
-        "تنطبق الفترة على أول 4 أسابيع من العرض.",
+        "Only months where this period appears in the data are listed. It applies to the first 4 weeks of the promotion.",
+        "Só aparecem os meses em que esta época existe nos dados. Aplica-se às primeiras 4 semanas da promoção.",
+        "Seuls les mois où cette période existe dans les données sont proposés. Elle s'applique aux 4 premières semaines de la promotion.",
+        "تظهر فقط الأشهر التي توجد فيها هذه الفترة في البيانات. وتنطبق على أول 4 أسابيع من العرض.",
     ),
     "r_season": (
         "{x} against the average month",
         "{x} face ao mês médio",
         "{x} par rapport au mois moyen",
         "{x} مقارنة بمتوسط الشهر",
-    ),
-    "occ_out": (
-        "The data has no {o} in {m}. This combination is extrapolation.",
-        "Os dados não têm {o} em {m}. Esta combinação é uma extrapolação.",
-        "Les données ne contiennent pas de {o} en {m}. Cette combinaison est une extrapolation.",
-        "لا تتضمن البيانات {o} في {m}. هذه التركيبة استقراء.",
     ),
     "occ_hist": (
         "What history shows, all brands and mechanics",

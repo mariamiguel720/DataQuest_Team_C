@@ -379,9 +379,15 @@ with tab4:
         if s_mech.startswith("free"):
             st.caption(t("free_eq", n=round((1 - s_depth) / s_depth)))
         months = t("months").split()
-        s_month = sticky(st.selectbox, t("s_month"), list(range(13)), key="s_month", default=0,
-                         format_func=lambda m: months[m - 1] if m else t("year_avg"))
         s_occ = sticky(st.selectbox, t("occasion"), ["normal", "ramadan", "eid"], format_func=t, key="s_occ", default="normal")
+        # Ramadan and Eid can only be simulated in months where the data has them, most observed month first.
+        seen = cycles[occasion_mask(cycles, s_occ)].month.value_counts().index.tolist()
+        m_opts = list(range(13)) if s_occ == "normal" else sorted(seen)
+        for state, k in ((st.session_state, f"s_month_{lang}"), (st.session_state.get("_kept", {}), "s_month")):
+            if k in state and state[k] not in m_opts:
+                state[k] = 0 if s_occ == "normal" else seen[0]
+        s_month = sticky(st.selectbox, t("s_month"), m_opts, key="s_month", default=m_opts[0],
+                         format_func=lambda m: months[m - 1] if m else t("year_avg"))
         if s_occ != "normal":
             st.caption(t("occ_note"))
         s_weeks = sticky(st.slider, t("duration"), 4, 24, step=4, key="s_weeks", default=4)
@@ -402,9 +408,6 @@ with tab4:
                   (t("uplift"), mad(sim["uplift"], True), t("r_base", x=mad(sim["baseline"]))
                    + (" · " + t("r_season", x=pct(sim["season"], sign=True)) if s_month or s_occ != "normal" else "")),
                   (t("cost"), mad(sim["cost"]), "")])
-            occ_cyc = cycles[occasion_mask(cycles, s_occ)]
-            if s_occ != "normal" and s_month and s_month not in set(occ_cyc.month):
-                note("⚠ " + t("occ_out", o=t(s_occ), m=months[s_month - 1]))
             if sim["similar"] < 20:
                 note("⚠ " + t("sim_thin", n=sim["similar"]))
             hist = segments(cycles.assign(channel="ALL") if s_ch == "ALL" else cycles, ("full", s_ch == "ALL"), ("brand", "channel", "mechanic"), margin, credit)
