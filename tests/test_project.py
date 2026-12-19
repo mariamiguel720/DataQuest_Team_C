@@ -1,5 +1,6 @@
 """Automated checks.  Run after run.py:  python -m unittest discover -s tests -v"""
 import json
+import pickle
 import string
 import sys
 import tempfile
@@ -37,7 +38,7 @@ class Preparation(unittest.TestCase):
 
     def test_sales_keep_returns_and_trim_text(self):
         row = dict.fromkeys(["PROMO_CODE_ARTICLE", "b_PROMOTYPE", "PROMO_CODE_MIX_ARTICLE", "c_PROMOTYPE"], "NULL")
-        row |= dict(TYPE_CANAL="DIRECT ", NUMERO_FACTURE="I1", ANNEE=2017, MOIS=7, JOUR=5, CodeClient="C1 ", CODE_PRODUIT="P1",
+        row |= dict(TYPE_CANAL="DIRECT ", NUMERO_FACTURE="I1", ANNEE=2017, MOIS=7, JOUR=5, CodeClient="C1 ", CODE_PRODUIT="P1", FORMAT="50",
                     PRODUIT="X", BRAND=" SLV", QTE_PACK=1, QTE_GRATUIT=0, REMISE=0, CA_NET=100.0)
         with tempfile.TemporaryDirectory() as d:
             pd.DataFrame([row, row | dict(CA_NET=-30.0)]).to_csv(Path(d) / "sales_rows.csv", index=False)
@@ -110,6 +111,34 @@ class Results(unittest.TestCase):
         promo, none = m.repurchase_rates(cycles(5, "x"), cycles(40, "none"))
         self.assertAlmostEqual(promo, none, delta=.12)
 
+    def test_minimum_sales_is_where_the_promotion_covers_its_cost(self):
+        with open(m.ART / "model.pkl", "rb") as f:
+            b = pickle.load(f)
+        c = pd.read_pickle(m.ART / "cycles.pkl")
+        for margin, credit in ((.2, 1), (.3, 1), (.3, .5)):
+            r = m.simulate(b, c, "SLV", "INDIRECT", "pct_article", .09, 1, 1., margin, credit)
+            raw = (r["min_sales"] / r["baseline"] - 1) / credit       # lift that reaches the minimum
+            rate = r["cost"] / (r["baseline"] + r["uplift"] / credit)  # promo cost per MAD sold
+            net = m.economics(r["baseline"] * raw, r["baseline"] * (1 + raw) * rate, margin, credit)
+            self.assertAlmostEqual(net, 0, delta=1)
+            self.assertEqual(r["net"] > 0, r["baseline"] + r["uplift"] > r["min_sales"])
+
+    def test_all_brands_is_the_sum_of_each_brand(self):
+        with open(m.ART / "model.pkl", "rb") as f:
+            b = pickle.load(f)
+        c = pd.read_pickle(m.ART / "cycles.pkl")
+        total, parts = m.simulate_brands(b, c, b["levels"]["brand"], "INDIRECT", "free_article", .09, 1, 1., .3)
+        self.assertGreater(len(parts), 1)
+        for k in ("baseline", "min_sales", "net"):
+            self.assertAlmostEqual(total[k], sum(x[k] for x in parts.values()), places=3)
+
+    def test_capped_orders_keep_a_plausible_cost(self):
+        """Promo cost follows capped sales: one huge order cannot cost far more than its discount allows."""
+        c = pd.read_pickle(m.ART / "cycles.pkl")
+        big = c[(c.mechanic != "none") & (c.actual >= c.actual.max())]
+        self.assertGreater(len(big), 0)
+        self.assertTrue((big.cost <= 1.5 * big.depth / (1 - big.depth) * big.actual).all())
+
     def test_supplied_data_was_preserved(self):
         a = json.loads((m.ART / "audit.json").read_text())
         self.assertEqual([k for k, ok in a["checks"].items() if not ok], [])
@@ -154,6 +183,12 @@ class App(unittest.TestCase):
         first = self.run_app().split("ad-acts")[-1].split("</p>")[0]
         self.assertIn("SLV · Indirect · % discount, product", first)
         self.assertIn("Season check: holds", first)
+
+    def test_simulator_takes_all_brands_or_one_bottle_size(self):
+        self.assertIn("Compare brands", self.run_app(s_brand_EN="ALL"))
+        self.assertIn("Compare bottle sizes", self.run_app(s_brand_EN="SLV"))
+        self.assertIn("Less precise by bottle size", self.run_app(s_brand_EN="SLV", s_size_SLV_EN="SLV|50"))
+        self.run_app(s_brand_EN="SLV", s_size_SLV_EN="SLV|200", s_ch_EN="DIRECT", s_occ_EN="ramadan")
 
     def test_survives_an_empty_selection_and_merged_channels(self):
         self.run_app(f_brand_EN=["FZO"], f_mech_EN=["free_basket"])

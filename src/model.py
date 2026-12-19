@@ -73,7 +73,7 @@ def load_sales() -> pd.DataFrame:
     return s
 
 
-def build_cycles(s: pd.DataFrame) -> pd.DataFrame:
+def build_cycles(s: pd.DataFrame, feats: pd.DataFrame | None = None) -> pd.DataFrame:
     """One row per observed customer-brand-week, with its forward 4-week outcome."""
     wk = s.groupby(KEY).agg(net1=("net_revenue_mad", "sum"), disc1=("discount_mad", "sum"),
                             channel=("channel", "first")).reset_index()
@@ -88,8 +88,8 @@ def build_cycles(s: pd.DataFrame) -> pd.DataFrame:
     wk["mechanic"] = wk.mechanic.fillna("none")
     wk["depth"] = wk.depth.fillna(0.0)
 
-    feats = pd.read_csv(GOLD / "mart_model_features.csv", parse_dates=["week_start"],
-                        low_memory=False)
+    if feats is None:
+        feats = pd.read_csv(GOLD / "mart_model_features.csv", parse_dates=["week_start"], low_memory=False)
     panel = feats[KEY].merge(wk[KEY + ["net1", "disc1"]], how="left", on=KEY)
     panel = panel.fillna({"net1": 0.0, "disc1": 0.0}).sort_values(["customer_id", "brand", "week_start"])
     g = panel.groupby(["customer_id", "brand"])
@@ -570,41 +570,50 @@ def simulate(bundle, cyc, brand, channel, mechanic, depth, cycles, participation
     c_rate = depth / (1 - depth) * coverage
     cost = c_rate * (base + uplift)
     net = economics(uplift, cost, margin, credit)
-    # Closed-form break-even lift independent of predicted lift: solves margin*(u + c*(1+u)) - c*(1+u) = 0.
-    denom = margin - (1 - margin) * c_rate
-    be_lift = float((1 - margin) * c_rate / denom) if denom > 1e-9 else np.nan
+    # Closed-form break-even lift, independent of the predicted lift: net impact is zero when the credited lift
+    # reaches it, i.e. margin*(credit*u + c*(1+u)) - c*(1+u) = 0, expressed as credit*u.
+    denom = margin * credit - (1 - margin) * c_rate
+    be_lift = float(credit * (1 - margin) * c_rate / denom) if denom > 1e-9 else np.nan
     return dict(lift=credit * float(uplift.sum() / base.sum()), baseline=float(base.sum()),
                 season=float(base.mean() / year_avg) - 1,
                 uplift=credit * float(uplift.sum()), cost=float(cost.sum()), net=float(net.sum()),
                 roi=float(net.sum() / cost.sum()) if cost.sum() > 0 else np.nan, contexts=len(ctx),
-                breakeven_lift=be_lift,
+                breakeven_lift=be_lift, min_sales=float(base.sum()) * (1 + be_lift),
                 similar=int(((ref.brand == brand) & ((ref.channel == channel) | (channel == "ALL"))
                              & ((ref.depth - depth).abs() <= .015)).sum()))
 
 
-# --------------------------------------------------------------------- main
-def main():
-    ART.mkdir(exist_ok=True)
-    s = load_sales()
-    df = build_cycles(s)
-    levels = {"brand": sorted(df.brand.unique()), "channel": sorted(df.channel.unique()),
-              "mechanic": MECHANICS}
-    names = list(candidates())
+def simulate_brands(bundle, cyc, brands, channel, *args, **kw):
+    """The same promotion on several brands at once: (total, {brand: result}), without brands that lack history.
 
-    # 1. Model selection by expanding-window CV, all before the final hold-out.
+    The total is a plain sum. It assumes the brands do not take sales from each other.
+    """
+    parts = {b: simulate(bundle, cyc, b, channel, *args, **kw) for b in brands}
+    parts = {b: r for b, r in parts.items() if r}
+    if not parts:
+        return None, {}
+    if len(parts) == 1:
+        return next(iter(parts.values())), parts
+    tot = {k: sum(r[k] for r in parts.values()) for k in ("baseline", "uplift", "cost", "net", "min_sales", "contexts", "similar")}
+    year_avg = sum(r["baseline"] / (1 + r["season"]) for r in parts.values())
+    return {**tot, "lift": tot["uplift"] / tot["baseline"], "breakeven_lift": tot["min_sales"] / tot["baseline"] - 1,
+            "season": tot["baseline"] / year_avg - 1, "roi": tot["net"] / tot["cost"] if tot["cost"] > 0 else np.nan}, parts
+
+
+# --------------------------------------------------------------------- main
+def select_model(df, levels, names):
+    """Model selection by expanding-window CV, all before the final hold-out: (best ML model, scores)."""
     folds, bounds = [], [pd.Timestamp(x) for x in CV_STARTS] + [TEST_START]
     for a, b in zip(bounds[:-1], bounds[1:]):
         # Outcomes of fold-test anchors must also close before the hold-out starts.
         end = min(b, TEST_START - pd.Timedelta(weeks=HORIZON))
         folds.append(evaluate(df, levels, a, end, names)[0])
     cv = {n: {k: float(np.mean([f[n][k] for f in folds])) for k in folds[0][n] if k != "vs_constant"} for n in names}
-    ml_names = [n for n in names if "benchmark" not in n]
-    best = min(ml_names, key=lambda n: cv[n]["mae"])
+    return min((n for n in names if "benchmark" not in n), key=lambda n: cv[n]["mae"]), cv
 
-    # 2. One-shot hold-out.
-    hold, base, sizes = evaluate(df, levels, TEST_START, pd.Timestamp.max, names)
 
-    # 3. Refit on everything for measurement and simulation.
+def measure(df, levels, best):
+    """Refit on everything, then score the non-overlapping (additive) cycles for measurement and simulation."""
     cap = float(df.net4.quantile(WINSOR))
     mu0 = Baseline(df, levels)
     full = add_baseline(df, mu0)
@@ -617,19 +626,14 @@ def main():
     promo = full[(full.mechanic != "none") & full.supported]
     model = fit_uplift(candidates()[best], promo, levels, cap)
 
-    x, r, w = uplift_xy(promo, levels, cap)
-    imp = permutation_importance(model, x, r, sample_weight=w, n_repeats=10, random_state=SEED,
-                                 scoring="neg_mean_absolute_error")
-    total = np.clip(imp.importances_mean, 0, None)
-    importance = {f: float(v) for f, v in sorted(
-        zip(UPLIFT_FEATURES, total / max(total.sum(), 1e-12)), key=lambda t: -t[1])}
-
-    # 4. Scored, non-overlapping cycles (additive). Identifiers replaced by a cluster code.
+    # Identifiers replaced by a cluster code.
     cyc = full[full.is_cycle].copy()
     cyc["actual"] = cyc.net4.clip(upper=cap)
     cyc["uplift"] = cyc.actual - cyc.baseline
     cyc["cost"] = np.where(cyc.mechanic == "none", 0.0,
                            (cyc.disc1 + cyc.later_disc - cyc.exp_later_disc).clip(lower=0))
+    # The largest orders count only up to the cap, so their cost is scaled by the same proportion.
+    cyc["cost"] *= np.where(cyc.net4 > cap, cap / cyc.net4.where(cyc.net4 > cap, cap), 1.0)
     cyc["same_week_actual"] = cyc.net1.clip(upper=df.net1.quantile(WINSOR))
     is_p = cyc.mechanic != "none"
     cyc["pred_lift"] = np.nan
@@ -639,7 +643,30 @@ def main():
             "month", "ramadan_days", "event_days", "promo_share_12w", "observed_weeks_last_12", "supported",
             "other_actual", "other_baseline", "later_promo"]
     keep += [c for c in HISTORY if c not in keep]  # lets the simulator re-score the baseline by season
-    cyc[keep].to_pickle(ART / "cycles.pkl")
+    bundle = {"model": model, "mu0": mu0, "levels": levels, "features": UPLIFT_FEATURES, "name": best}
+    return cyc[keep], bundle, promo, cap
+
+
+def main():
+    ART.mkdir(exist_ok=True)
+    s = load_sales()
+    df = build_cycles(s)
+    levels = {"brand": sorted(df.brand.unique()), "channel": sorted(df.channel.unique()),
+              "mechanic": MECHANICS}
+    names = list(candidates())
+    best, cv = select_model(df, levels, names)
+    # One-shot hold-out.
+    hold, base, sizes = evaluate(df, levels, TEST_START, pd.Timestamp.max, names)
+    cyc, bundle, promo, cap = measure(df, levels, best)
+    cyc.to_pickle(ART / "cycles.pkl")
+    is_p = cyc.mechanic != "none"
+
+    x, r, w = uplift_xy(promo, levels, cap)
+    imp = permutation_importance(bundle["model"], x, r, sample_weight=w, n_repeats=10, random_state=SEED,
+                                 scoring="neg_mean_absolute_error")
+    total = np.clip(imp.importances_mean, 0, None)
+    importance = {f: float(v) for f, v in sorted(
+        zip(UPLIFT_FEATURES, total / max(total.sum(), 1e-12)), key=lambda t: -t[1])}
 
     # Exclude partial March 2018 overlap so Tab 1 KPIs match the stated exclusion rule.
     s_full = s[s.week_start <= LAST_WEEK]
@@ -663,7 +690,7 @@ def main():
     cal[cal.event_names.notna() | cal.is_ramadan][["date", "event_names", "is_ramadan"]].to_pickle(ART / "calendar.pkl")
 
     with open(ART / "model.pkl", "wb") as f:
-        pickle.dump({"model": model, "mu0": mu0, "levels": levels, "features": UPLIFT_FEATURES, "name": best}, f)
+        pickle.dump(bundle, f)
 
     # Committed JSON holds model quality only: no revenue totals, no identifiers.
     metrics = {

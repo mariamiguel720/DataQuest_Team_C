@@ -22,7 +22,7 @@ RENAME = {
     "CODE_PRODUIT": "product_code", "PRODUIT": "produit", "BRAND": "brand", "QTE_PACK": "quantity_packs",
     "QTE_GRATUIT": "free_quantity_source", "REMISE": "discount_mad", "CA_NET": "net_revenue_mad",
     "PROMO_CODE_ARTICLE": "promo_code_article", "b_PROMOTYPE": "b_promotype",
-    "PROMO_CODE_MIX_ARTICLE": "promo_code_mix_article", "c_PROMOTYPE": "c_promotype",
+    "PROMO_CODE_MIX_ARTICLE": "promo_code_mix_article", "c_PROMOTYPE": "c_promotype", "FORMAT": "size_cl",
 }
 INCOMPLETE_FROM = pd.Timestamp("2018-03-01")  # March 2018 is incomplete (brief, section 6.2)
 

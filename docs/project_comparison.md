@@ -69,9 +69,9 @@ The same-season comparison splits the two largest Extend decisions:
 | Against the same season | Extend: +85k on 110 of 164 cycles | Modify: -23k on 64 of 136 cycles |
 | Without any one customer | Extend in 26 of 26 | Extend in 19 of 22 |
 | If only half the lift is real | Extend | Modify |
-| Break-even margin | 23% | 13% |
+| Break-even margin | 17% | 13% |
 
-**Recommendation: lead with the SLV % discount** and keep the free-goods contrast between channels as the insight and the demo. Its one weakness is the higher break-even margin: it pays back in 91% of resamples at a 30% margin, but only 35% at 20%.
+**Recommendation: lead with the SLV % discount** and keep the free-goods contrast between channels as the insight and the demo. Its break-even margin is slightly higher, but it pays back more reliably: in over 99% of resamples at a 30% margin and 84% at 20%, against 89% and 77% for free goods. Its weak point is concentration: 10 of its 164 cycles are very large orders and bring more than half of the gain. Without them it is still Extend: +94k (27k to 147k).
 
 ## The hardest question the jury could ask A
 

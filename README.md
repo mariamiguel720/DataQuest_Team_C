@@ -16,11 +16,12 @@ python run.py --data "PATH/TO/SUPPLIED/data"
 streamlit run app/streamlit_app.py
 ```
 
-`run.py` does three steps, in under a minute. Each one can also be run alone:
+`run.py` does four steps, in about a minute. Each one can also be run alone:
 
 1. `python src/prepare.py --data ...` finds `sales_rows.csv` and `calendar_events.csv` anywhere in the supplied folder, cleans them and writes `data/prepared/`.
 2. `python src/audit.py --data ...` checks that no sale was lost or changed and compares the sales with the invoices. It stops if a check fails.
 3. `python src/model.py` retrains the ML models **and** the rule-based baselines, runs both tests and writes every precomputed result to `artifacts/`.
+4. `python src/sizes.py` trains the same model by brand and bottle size, for the simulator.
 
 The app reads `artifacts/` and recalculates the outputs for each selection. The random seed is fixed, so the numbers are the same each time.
 
@@ -37,6 +38,7 @@ run.py                 rebuilds everything from the supplied folder
 src/prepare.py         supplied files to clean tables
 src/audit.py           checks against the supplied files and the invoices
 src/model.py           training, rule baselines, both tests, decision and simulation logic
+src/sizes.py           the same model by bottle size
 src/package.py         builds the submission zip without data
 src/eda.py             descriptive calculations shared by the app and the EDA notebook
 app/streamlit_app.py   summary, data exploration, performance and Test 1, simulator, model and Test 2, method
@@ -108,3 +110,5 @@ We use ML here because NIR is a total, and the median's error on the total would
 - There is no cost or margin in the data, so nothing here is profit.
 - 51% of discount value has no promo code and may be contractual. It is shown as its own type.
 - Weeks without a sales row count as zero sales. Only 1.5% of them have an invoice for that brand that is missing from the sales file. Still, 1,256 of 12,313 invoices (13% of invoiced value) are not in the sales file. March 2018 is incomplete and excluded.
+- Bottle sizes: 14 brand sizes (95% of revenue) have enough history for the simulator. On later data, this model puts normal sales 11% too low, so it compares sizes and never gives a verdict.
+- The simulator's minimum sales cover the promotion's own cost at an assumed margin. They are not company profit.

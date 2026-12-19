@@ -19,7 +19,8 @@ import explore  # noqa: E402
 from brand import mark, shelf  # noqa: E402
 from i18n import LANGS, translator  # noqa: E402
 from src.model import (ART, LAST_WEEK, MECHANICS, cannibalization, economics, net_of_losses, nir_parts,  # noqa: E402
-                       occasion_mask, repurchase_rates, segment_table, simulate, test1_baseline_table, test1_season_table)
+                       occasion_mask, repurchase_rates, segment_table, simulate_brands, test1_baseline_table, test1_season_table)
+from src.sizes import size_name  # noqa: E402
 from theme import FAMILY, THEMES, css, style_fig  # noqa: E402
 
 st.set_page_config(page_title="ArteDrink", page_icon="💧", layout="wide")
@@ -32,7 +33,9 @@ def load():
         bundle = pickle.load(f)
     eda = [pd.read_pickle(ART / f"{n}.pkl") for n in ("eda", "episodes", "calendar")]
     audit = json.loads((ART / "audit.json").read_text()) if (ART / "audit.json").exists() else None
-    return cyc, weekly, bundle, json.loads((ART / "metrics.json").read_text()), eda, audit
+    with open(ART / "sizes.pkl", "rb") as f:
+        by_size = pickle.load(f)
+    return cyc, weekly, bundle, json.loads((ART / "metrics.json").read_text()), eda, audit, by_size
 
 
 @st.cache_data(show_spinner=False)
@@ -52,11 +55,11 @@ def test1_season(_cyc, _controls, sig, margin, credit):
 
 
 @st.cache_data(show_spinner=False)
-def sim_curves(_bundle, _cycles, brand, channel, mechanic, depth, cycles_n, participation, margin, credit, month, occasion):
+def sim_curves(_bundle, _cycles, brands, channel, mechanic, depth, cycles_n, participation, margin, credit, month, occasion):
     """Net impact by discount level for the chosen launch, and by launch month for the chosen discount."""
     def net(d, m, o):
-        return simulate(_bundle, _cycles, brand, channel, mechanic, float(d), cycles=cycles_n, participation=participation,
-                        margin=margin, credit=credit, month=m, occasion=o)["net"]
+        return simulate_brands(_bundle, _cycles, brands, channel, mechanic, float(d), cycles=cycles_n, participation=participation,
+                               margin=margin, credit=credit, month=m, occasion=o)[0]["net"]
     grid = np.arange(.05, .2501, .01)
     return grid, [net(d, month, occasion) for d in grid], [net(depth, m, "normal") for m in range(1, 13)]
 
@@ -86,10 +89,10 @@ C, RTL = THEMES[mode], lang == "AR"
 st.markdown(css(C, RTL), unsafe_allow_html=True)
 
 if not all((ART / f).exists() for f in ("cycles.pkl", "weekly.pkl", "model.pkl", "metrics.json", "eda.pkl",
-                                           "episodes.pkl", "calendar.pkl")):
+                                           "episodes.pkl", "calendar.pkl", "sizes.pkl")):
     st.error(t("missing"))
     st.stop()
-cycles, weekly, bundle, metrics, (eda, episodes, calendar), audit = load()
+cycles, weekly, bundle, metrics, (eda, episodes, calendar), audit, by_size = load()
 # Exclude weeks touching incomplete March 2018 from KPI totals to stay consistent with limit c_6.
 weekly = weekly[weekly.week_start <= LAST_WEEK].copy()
 eda = eda[eda.week_start <= LAST_WEEK]
@@ -99,7 +102,7 @@ ch_name = lambda c: t("both" if c == "ALL" else c.lower())  # noqa: E731
 with st.container(key="adbar"):
     b1, b2, b3, b4, b5, b6 = st.columns([1.35, 1.35, 2.3, 1.9, 2, 1.5], vertical_alignment="bottom")
     with b1:
-        f_brand = sticky(st.multiselect, t("brand"), BRANDS, placeholder=t("all"), key="f_brand", default=[])
+        f_brand = sticky(st.multiselect, t("brand"), BRANDS, placeholder=t("all_brands"), key="f_brand", default=[])
     with b2:
         f_channel = sticky(st.multiselect, t("channel"), CHANNELS, placeholder=t("all"), format_func=ch_name, key="f_channel", default=[])
     with b3:
@@ -448,7 +451,14 @@ with tab4:
     left, right = st.columns([1, 2], gap="large")
     with left:
         st.subheader(t("sim_t"))
-        s_brand = sticky(st.selectbox, t("brand"), BRANDS, key="s_brand", default="SLV" if "SLV" in BRANDS else BRANDS[0])
+        s_brand = sticky(st.selectbox, t("brand"), ["ALL", *BRANDS], key="s_brand", default="SLV" if "SLV" in BRANDS else "ALL",
+                         format_func=lambda b: t("all_brands") if b == "ALL" else b)
+        sizes = [x for x in by_size["bundle"]["levels"]["brand"] if x.split("|")[0] == s_brand]
+        sizes.sort(key=lambda x: int(x.split("|")[1]))
+        s_size = sticky(st.selectbox, t("size"), ["ALL", *sizes], key=f"s_size_{s_brand}", default="ALL", disabled=not sizes,
+                        format_func=lambda x: t("all_sizes") if x == "ALL" else size_name(x))
+        if not sizes:
+            st.caption(t("size_pick" if s_brand == "ALL" else "size_few"))
         s_ch = sticky(st.selectbox, t("channel"), [*CHANNELS, "ALL"], format_func=ch_name, key="s_ch", default=CHANNELS[-1])
         s_mech = sticky(st.selectbox, t("mechanic"), MECHANICS[:4], format_func=t, key="s_mech", default=MECHANICS[0])
         s_depth = sticky(st.slider, t("depth"), 5, 25, key="s_depth", default=9) / 100
@@ -469,7 +479,12 @@ with tab4:
         s_weeks = sticky(st.slider, t("duration"), 4, 24, step=4, key="s_weeks", default=4)
         s_part = sticky(st.slider, t("participation"), 10, 100, step=10, key="s_part", default=100) / 100
     args = dict(cycles=s_weeks // metrics["horizon_weeks"], participation=s_part, margin=margin, credit=credit)
-    sim = simulate(bundle, cycles, s_brand, s_ch, s_mech, s_depth, **args, month=s_month or None, occasion=s_occ)
+    when = dict(month=s_month or None, occasion=s_occ)
+    sized = s_size != "ALL"
+    # A chosen size uses the model trained by brand and size; everything else uses the brand model.
+    s_bundle, s_cycles = (by_size["bundle"], by_size["cycles"]) if sized else (bundle, cycles)
+    names = (s_size,) if sized else tuple(BRANDS) if s_brand == "ALL" else (s_brand,)
+    sim, parts = simulate_brands(s_bundle, s_cycles, names, s_ch, s_mech, s_depth, **args, **when)
     with right:
         if sim is None:
             note(t("sim_none"))
@@ -480,20 +495,56 @@ with tab4:
                 f'{chip("keep" if ok else "stop", t("sim_good" if ok else "sim_bad"))}<div class="l" style="margin-top:10px">{escape(t("net"))}</div>'
                 f'<div class="v">{ltr(mad(sim["net"], True))}</div><div class="s">{escape(t("k_profit_s", roi=pct(sim["roi"], sign=True), m=pct(margin)))}</div></div>',
                 unsafe_allow_html=True)
-            kpis([(t("r_lift"), pct(sim["lift"], sign=True), t("r_be", x=pct(sim["breakeven_lift"], sign=True))),
-                  (t("uplift"), mad(sim["uplift"], True), t("r_base", x=mad(sim["baseline"]))
+            gap = sim["baseline"] + sim["uplift"] - sim["min_sales"]
+            reachable = pd.notna(sim["min_sales"])
+            kpis([(t("min_base"), mad(sim["baseline"]), t("min_base_s", n=s_weeks)
                    + (" · " + t("r_season", x=pct(sim["season"], sign=True)) if s_month or s_occ != "normal" else "")),
+                  (t("min_need"), mad(sim["min_sales"]) if reachable else "–",
+                   t("min_need_s", x=pct(sim["breakeven_lift"], sign=True), m=pct(margin)) if reachable else t("min_never", m=pct(margin))),
+                  (t("min_pred"), mad(sim["baseline"] + sim["uplift"]), t("min_pred_s", x=pct(sim["lift"], sign=True))
+                   + (" · " + t("min_above" if gap >= 0 else "min_below", x=mad(abs(gap))) if reachable else "")),
                   (t("cost"), mad(sim["cost"]), "")])
-            if sim["similar"] < 20:
+            st.caption(t("min_note"))
+            if sized:
+                q = by_size["quality"]
+                note("⚠ " + t("size_note", x=pct(abs(q["baseline_bias_pct"]) / 100)))
+            if len(names) == 1 and sim["similar"] < 20:
                 note("⚠ " + t("sim_thin", n=sim["similar"]))
-            hist = segments(cycles.assign(channel="ALL") if s_ch == "ALL" else cycles, ("full", s_ch == "ALL"), ("brand", "channel", "mechanic"), margin, credit)
-            h = hist[(hist.brand == s_brand) & (hist.channel == s_ch) & (hist.mechanic == s_mech)]
-            if len(h) and h.iloc[0].cycles >= 10:
-                r = h.iloc[0]
+
+            def history(cyc_, sig):
+                h = segments(cyc_.assign(channel="ALL") if s_ch == "ALL" else cyc_, (sig, s_ch == "ALL"), ("brand", "channel", "mechanic"), margin, credit)
+                return h[(h.channel == s_ch) & (h.mechanic == s_mech)].set_index("brand")
+
+            hist = history(s_cycles, "sizes" if sized else "full")
+            if len(names) == 1 and names[0] in hist.index and hist.loc[names[0]].cycles >= 10:
+                r = hist.loc[names[0]]
                 st.caption(t("sim_hist", lift=pct(r.own_lift, sign=True), lo=pct(r.own_lo, sign=True), hi=pct(r.own_hi, sign=True), n=r.cycles))
-                if ok and r.verdict in ("stop", "modify"):
+                if ok and not sized and r.verdict in ("stop", "modify"):  # sizes get no verdict: too little evidence
                     note("⚠ " + t("sim_conflict", v=t(r.verdict)))
-            grid, nets, by_month = sim_curves(bundle, cycles, s_brand, s_ch, s_mech, s_depth, args["cycles"], args["participation"],
+
+            # Side by side: every brand, or every size of the chosen brand.
+            if not sized and (s_brand == "ALL" or sizes):
+                rows_, past = parts, hist
+                if s_brand != "ALL":
+                    rows_ = simulate_brands(by_size["bundle"], by_size["cycles"], sizes, s_ch, s_mech, s_depth, **args, **when)[1]
+                    past = history(by_size["cycles"], "sizes")
+                st.markdown(f"#### {t('cmp_brands' if s_brand == 'ALL' else 'cmp_sizes')}")
+
+                def past_cell(b):
+                    if b not in past.index or past.loc[b].verdict == "insufficient":
+                        return escape(t("cmp_none"))
+                    r = past.loc[b]
+                    return chip(r.verdict) if s_brand == "ALL" else ltr(f"{pct(r.own_lo, sign=True)} / {pct(r.own_hi, sign=True)}")
+                if rows_:
+                    table([t("brand" if s_brand == "ALL" else "size"), t("cmp_hist" if s_brand == "ALL" else "cmp_lift"), t("min_base"), t("min_need"), t("min_pred"), t("net"), t("cmp_similar")],
+                          [[f"<b>{escape(b if s_brand == 'ALL' else size_name(b))}</b>",
+                            past_cell(b), mad(x["baseline"]), mad(x["min_sales"]), mad(x["baseline"] + x["uplift"]), mad(x["net"], True), x["similar"]]
+                           for b, x in sorted(rows_.items(), key=lambda i: -i[1]["baseline"])], 2)
+                left_out = [b for b in (names if s_brand == "ALL" else sizes) if b not in rows_]
+                if left_out:
+                    st.caption(t("cmp_out", x=", ".join(b if s_brand == "ALL" else size_name(b) for b in left_out)))
+                st.caption(t("cmp_brands_n") if s_brand == "ALL" else t("cmp_sizes_n", x=pct(abs(by_size["quality"]["baseline_bias_pct"]) / 100)))
+            grid, nets, by_month = sim_curves(s_bundle, s_cycles, tuple(parts), s_ch, s_mech, s_depth, args["cycles"], args["participation"],
                                               args["margin"], args["credit"], s_month or None, s_occ)
             fig = go.Figure(go.Scatter(x=grid, y=nets, mode="lines", line=dict(color=C["free"], width=2), showlegend=False,
                                        hovertemplate="%{x:.0%}: %{y:,.0f} MAD<extra></extra>"))
