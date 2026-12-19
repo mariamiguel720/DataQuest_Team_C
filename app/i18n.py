@@ -916,10 +916,10 @@ S = {
         "سجل هذه التركيبة: زيادة {lift} (نطاق 90%: من {lo} إلى {hi}، {n} دورة).",
     ),
     "eda_note": (
-        "Descriptive figures from all sales. Brand, channel and date filters apply; the mechanic filter does not. These are not promotion effects.",
-        "Números descritivos de todas as vendas. Aplicam-se os filtros de marca, canal e período; o de mecânica não. Não são efeitos das promoções.",
-        "Chiffres descriptifs de toutes les ventes. Les filtres marque, canal et période s'appliquent, pas celui de mécanique. Ce ne sont pas des effets des promotions.",
-        "أرقام وصفية لجميع المبيعات. تنطبق عوامل العلامة والقناة والفترة دون عامل الآلية. وهي ليست آثارًا للعروض.",
+        "Descriptive figures from all sales up to 25 February 2018 (March is incomplete). Brand, channel and date filters apply; the mechanic filter does not. These are not promotion effects.",
+        "Números descritivos de todas as vendas até 25 de fevereiro de 2018 (março está incompleto). Aplicam-se os filtros de marca, canal e período; o de mecânica não. Não são efeitos das promoções.",
+        "Chiffres descriptifs de toutes les ventes jusqu'au 25 février 2018 (mars est incomplet). Les filtres marque, canal et période s'appliquent, pas celui de mécanique. Ce ne sont pas des effets des promotions.",
+        "أرقام وصفية لجميع المبيعات حتى 25 فبراير 2018 (بيانات مارس غير مكتملة). تنطبق عوامل العلامة والقناة والفترة دون عامل الآلية. وهي ليست آثارًا للعروض.",
     ),
     "e1": (
         "Sales over time",
@@ -976,10 +976,10 @@ S = {
         "الفواتير لكل عميل شهريًا",
     ),
     "growth": (
-        "Revenue growth, 2017 on 2016",
-        "Crescimento da receita, 2017 vs 2016",
-        "Croissance du CA, 2017 vs 2016",
-        "نمو الإيرادات، 2017 مقابل 2016",
+        "Revenue growth, 2016 to 2017",
+        "Crescimento da receita, de 2016 para 2017",
+        "Croissance du CA, de 2016 à 2017",
+        "نمو الإيرادات من 2016 إلى 2017",
     ),
     "wk_t": (
         "Weekly net revenue",
@@ -1113,11 +1113,17 @@ S = {
         "Les 10 premiers produits font {x} du CA",
         "أهم 10 منتجات تحقق {x} من الإيرادات",
     ),
+    "growth_na": (
+        "Select both full years to compare",
+        "Selecione os dois anos completos para comparar",
+        "Sélectionnez les deux années complètes pour comparer",
+        "اختر السنتين كاملتين للمقارنة",
+    ),
     "growth_s": (
-        "Growth 2017 on 2016",
-        "Crescimento 2017 vs 2016",
-        "Croissance 2017 vs 2016",
-        "النمو 2017 مقابل 2016",
+        "Growth 2016 to 2017",
+        "Crescimento 2016 para 2017",
+        "Croissance 2016 à 2017",
+        "النمو من 2016 إلى 2017",
     ),
     "episodes": (
         "Promotion episodes",

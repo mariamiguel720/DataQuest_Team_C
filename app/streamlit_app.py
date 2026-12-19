@@ -74,6 +74,7 @@ if not all((ART / f).exists() for f in ("cycles.pkl", "weekly.pkl", "model.pkl",
 cycles, weekly, bundle, metrics, (eda, episodes, calendar) = load()
 # Exclude weeks touching incomplete March 2018 from KPI totals to stay consistent with limit c_6.
 weekly = weekly[weekly.week_start <= LAST_WEEK].copy()
+eda = eda[eda.week_start <= LAST_WEEK]
 BRANDS, CHANNELS = bundle["levels"]["brand"], bundle["levels"]["channel"]
 ch_name = lambda c: t("both" if c == "ALL" else c.lower())  # noqa: E731
 
@@ -280,7 +281,9 @@ with tab1:
 # ---------------------------------------------------------- tab 2: explore
 with tab2:
     ep = scope(episodes, False, "first_active_week")
-    explore.render(scope(eda, False, "date"), ep, calendar, dict(
+    explore.render(scope(eda, False), ep, calendar, dict(
+        # Growth compares 2016 with 2017 only when every week of both years is selected.
+        full_years=pd.Timestamp(d0) <= pd.Timestamp("2015-12-28") and pd.Timestamp(d1) >= pd.Timestamp("2017-12-25"),
         t=t, C=C, plot=plot, kpis=kpis, table=table, pct=pct, mad=mad, num=num, ch_name=ch_name, style_fig=style_fig, family=FAMILY))
 
 # ------------------------------------------------------ tab 3: performance

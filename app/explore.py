@@ -49,9 +49,9 @@ def render(d, episodes, cal, ui):
     # ------------------------------------------------------------ over time
     with a:
         yr = d.groupby(d.date.dt.year).net.sum()
-        growth = yr.get(2017, np.nan) / yr.get(2016, np.nan) - 1 if (d.date.min().year <= 2016 and d.date.max().year >= 2017) else np.nan
+        growth = yr.get(2017, np.nan) / yr.get(2016, np.nan) - 1 if ui["full_years"] else np.nan
         n_inv = d.invoice.nunique()
-        kpis([(t("k_revenue"), mad(rev), ""), (t("growth"), pct(growth, sign=True), ""), (t("invoices"), num(n_inv), ""),
+        kpis([(t("k_revenue"), mad(rev), ""), (t("growth"), pct(growth, sign=True), "" if ui["full_years"] else t("growth_na")), (t("invoices"), num(n_inv), ""),
               (t("customers"), num(d.customer.nunique()), ""), (t("basket"), mad(rev / n_inv), "")])
         w = d[d.week_start <= LAST_FULL_WEEK].groupby("week_start").net.sum().asfreq("7D", fill_value=0)
         wins = event_windows(cal)
@@ -146,7 +146,7 @@ def render(d, episodes, cal, ui):
         g = d.groupby("brand")[["net", "promo", "discount"]].sum().sort_values("net", ascending=False)
         cust = d[d.net > 0].groupby("brand").customer.nunique()
         yb = d[d.date.dt.year.isin([2016, 2017])].groupby(["brand", d.date.dt.year]).net.sum().unstack()
-        gr = (yb[2017] / yb[2016] - 1) if {2016, 2017} <= set(yb.columns) else pd.Series(dtype=float)
+        gr = (yb[2017] / yb[2016] - 1) if ui["full_years"] and {2016, 2017} <= set(yb.columns) else pd.Series(dtype=float)
         left, right = st.columns(2)
         with left:
             s = g.net / rev
