@@ -874,10 +874,10 @@ S = {
         "إعادة الشراء بعد العرض",
     ),
     "repurch_s": (
-        "Customer-brands at 90% or more of normal sales in weeks 2 to 4. Without promotion: {x}",
-        "Pares cliente-marca com 90% ou mais das vendas normais nas semanas 2 a 4. Sem promoção: {x}",
-        "Couples client-marque à 90 % ou plus des ventes normales en semaines 2 à 4. Sans promotion : {x}",
-        "أزواج عميل-علامة عند 90% أو أكثر من المبيعات المعتادة في الأسابيع 2 إلى 4. بدون عرض: {x}",
+        "Customer-brands at 90% or more of normal sales in weeks 2 to 4. Without promotion: {x}, on the same pairs and number of cycles",
+        "Pares cliente-marca com 90% ou mais das vendas normais nas semanas 2 a 4. Sem promoção: {x}, com os mesmos pares e número de ciclos",
+        "Couples client-marque à 90 % ou plus des ventes normales en semaines 2 à 4. Sans promotion : {x}, sur les mêmes couples et le même nombre de cycles",
+        "أزواج عميل-علامة عند 90% أو أكثر من المبيعات المعتادة في الأسابيع 2 إلى 4. بدون عرض: {x}، لنفس الأزواج وبنفس عدد الدورات",
     ),
     "ci_note": (
         "Lines show the 90% range.",

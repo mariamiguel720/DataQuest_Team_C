@@ -100,6 +100,16 @@ class Results(unittest.TestCase):
         self.assertGreaterEqual(q["purge_weeks"], m.HORIZON)
         self.assertEqual(set(q["baseline_model_holdout"]["rules"]), {"run_rate", "customer_mean", "customer_median"})
 
+    def test_repurchase_compares_the_same_number_of_cycles(self):
+        """Identical behaviour must give about the same rate, even with far fewer promoted cycles."""
+        rng = np.random.default_rng(0)
+        def cycles(n, mechanic):
+            after = rng.lognormal(0, 1, 60 * n)
+            return pd.DataFrame({"customer": np.repeat(np.arange(60), n), "brand": "A", "mechanic": mechanic, "supported": True,
+                                 "actual": after, "same_week_actual": 0., "baseline": np.exp(.5), "baseline_same_week": 0.})
+        promo, none = m.repurchase_rates(cycles(5, "x"), cycles(40, "none"))
+        self.assertAlmostEqual(promo, none, delta=.12)
+
     def test_supplied_data_was_preserved(self):
         a = json.loads((m.ART / "audit.json").read_text())
         self.assertEqual([k for k, ok in a["checks"].items() if not ok], [])

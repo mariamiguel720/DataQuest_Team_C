@@ -19,7 +19,7 @@ import explore  # noqa: E402
 from brand import mark, shelf  # noqa: E402
 from i18n import LANGS, translator  # noqa: E402
 from src.model import (ART, LAST_WEEK, MECHANICS, cannibalization, economics, net_of_losses, nir_parts,  # noqa: E402
-                       occasion_mask, repurchase_rate, segment_table, simulate, test1_baseline_table, test1_season_table)
+                       occasion_mask, repurchase_rates, segment_table, simulate, test1_baseline_table, test1_season_table)
 from theme import FAMILY, THEMES, css, style_fig  # noqa: E402
 
 st.set_page_config(page_title="ArteDrink", page_icon="💧", layout="wide")
@@ -357,7 +357,8 @@ with tab3:
             can = cannibalization(cyc)
             cards = [kpi_card(t("cannib"), pct(can[0], 1, True), t("cannib_s", lo=pct(can[1], sign=True), hi=pct(can[2], sign=True)))] if can else []
             # The unpromoted comparison ignores the mechanic filter, which would remove it.
-            cards.append(kpi_card(t("repurch"), pct(repurchase_rate(cyc, True)), t("repurch_s", x=pct(repurchase_rate(scope(cycles, False), False)))))
+            rep, rep_none = repurchase_rates(cyc, scope(cycles, False))
+            cards.append(kpi_card(t("repurch"), pct(rep), t("repurch_s", x=pct(rep_none))))
             st.markdown(f'<div class="ad-stack">{"".join(cards)}</div>', unsafe_allow_html=True)
             st.caption(t("later_note", x=pct(measured.later_promo.mean())))
 

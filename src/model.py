@@ -485,14 +485,32 @@ def cannibalization(cyc, draws=1000):
     return c[:, 0].sum() / c[:, 1].sum() - 1, np.quantile(r, .05), np.quantile(r, .95)
 
 
-def repurchase_rate(cyc, promoted):
-    """Share of customer-brands whose weeks 2-4 reach at least 90% of expected sales."""
-    d = cyc[(cyc.mechanic != "none") == promoted]
-    d = d[d.supported].assign(after=lambda x: x.actual - x.same_week_actual,
-                              exp=lambda x: x.baseline - x.baseline_same_week)
-    g = d.groupby(["customer", "brand"])[["after", "exp"]].sum()
-    g = g[g.exp > 0]
-    return float((g.after >= .9 * g.exp).mean()) if len(g) >= 10 else np.nan
+def repurchase_rates(promoted, unpromoted, draws=400):
+    """Share of customer-brands whose weeks 2-4 reach at least 90% of expected sales: (promoted, unpromoted).
+
+    Pairs have fewer promoted than unpromoted cycles, and a total over few cycles misses the 90% mark more
+    often by chance alone. So both shares use the same pairs and, in each pair, the same number of cycles,
+    drawn at random and averaged over many draws.
+    """
+    def by_pair(cyc):
+        d = cyc[cyc.supported]
+        d = pd.DataFrame({"c": d.customer, "b": d.brand, "after": d.actual - d.same_week_actual,
+                          "exp": d.baseline - d.baseline_same_week})
+        return {k: g[["after", "exp"]].to_numpy() for k, g in d[d.exp > 0].groupby(["c", "b"])}
+
+    a, b = by_pair(promoted[promoted.mechanic != "none"]), by_pair(unpromoted[unpromoted.mechanic == "none"])
+    pairs = sorted(a.keys() & b.keys())
+    if len(pairs) < 10:
+        return np.nan, np.nan
+    rng = np.random.default_rng(SEED)
+
+    def reached(x, n):
+        t = x[rng.random((draws, len(x))).argsort(axis=1)[:, :n]].sum(axis=1)
+        return (t[:, 0] >= .9 * t[:, 1]).mean()
+
+    sizes = [min(len(a[k]), len(b[k])) for k in pairs]
+    return (float(np.mean([reached(a[k], n) for k, n in zip(pairs, sizes)])),
+            float(np.mean([reached(b[k], n) for k, n in zip(pairs, sizes)])))
 
 
 OCCASIONS = {"normal": (0, 0), "ramadan": (7, 0), "eid": (0, 2)}  # (ramadan_days, eid_days) in the launch week
