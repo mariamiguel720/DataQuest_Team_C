@@ -1,0 +1,110 @@
+{
+  "sources": {
+    "sales_rows": {
+      "rows": 29204,
+      "columns": 34,
+      "trimmed_cells": 24343,
+      "sha256": "d8f0fda48b25af61f4ad6295c9a6d37030eea907b8341cb25b485eb1d9fcfaa8"
+    },
+    "invoice_head": {
+      "rows": 12313,
+      "columns": 24,
+      "trimmed_cells": 0,
+      "sha256": "3a764d955cbd52a2d319930a8187ecf69115ff7d27b36a90d042ef0dc91a1172"
+    },
+    "invoice_lines": {
+      "rows": 39865,
+      "columns": 19,
+      "trimmed_cells": 6488,
+      "sha256": "866c72255a907feb8f69f297dcfd5e020f851c2505e3ccb6571e3876edc809de"
+    },
+    "promo_details": {
+      "rows": 12848,
+      "columns": 21,
+      "trimmed_cells": 993,
+      "sha256": "f35f03d8e436754bbcc5c871682e59ca920d39387ef7d7aab03517a379f833a2"
+    },
+    "calendar_events": {
+      "rows": 72,
+      "columns": 3,
+      "trimmed_cells": 0,
+      "sha256": "ffb85922711c39f0b9252696a8cc3838495c9959576ee7f6865c3d77626f6208"
+    }
+  },
+  "format": "csv",
+  "analysis_grain": [
+    "week_start",
+    "customer_id",
+    "brand"
+  ],
+  "counts": {
+    "fact_sales": 29204,
+    "dim_date": 1169,
+    "dim_week": 167,
+    "dim_product_variant": 328,
+    "erp_invoice_product_summary": 34083,
+    "bridge_sales_promotion": 8212,
+    "mart_weekly_customer_brand_segment": 15416,
+    "mart_weekly_customer_brand_observed": 15416,
+    "mart_weekly_customer_brand_panel": 55255,
+    "fact_promotion_episodes": 5478,
+    "bridge_episode_weeks": 7245,
+    "mart_episode_windows": 51069,
+    "mart_model_features": 55255
+  },
+  "quality": {
+    "source_rows": 29204,
+    "fact_rows": 29204,
+    "net_revenue_mad": 11188965.633443,
+    "negative_quantity_rows": 421,
+    "invoices_not_in_sales": 1256,
+    "invoice_amount_differences_over_001": 2624,
+    "duplicate_erp_invoice_product_rows": 5782,
+    "unmatched_promo_bridge_rows": 0,
+    "observed_panel_weeks": 15416,
+    "unobserved_panel_weeks": 39839,
+    "strict_reference_weeks": 2909,
+    "episodes_all_windows_inside_bounds": 5010
+  },
+  "feature_columns": [
+    "customer_id",
+    "brand",
+    "month",
+    "iso_week",
+    "year",
+    "season_sin",
+    "season_cos",
+    "ramadan_days",
+    "eid_days",
+    "event_days",
+    "weeks_since_first_observed",
+    "weeks_since_last_observed_sale",
+    "weeks_since_last_recorded_promo",
+    "lag_1",
+    "lag_2",
+    "lag_4",
+    "lag_8",
+    "lag_12",
+    "rolling_mean_4",
+    "rolling_std_4",
+    "observed_weeks_last_4",
+    "rolling_mean_8",
+    "rolling_std_8",
+    "observed_weeks_last_8",
+    "rolling_mean_12",
+    "rolling_std_12",
+    "observed_weeks_last_12"
+  ],
+  "assumptions": [
+    "CA_NET est la recette de référence; ne pas retrancher REMISE ou les retours une deuxième fois.",
+    "Les unités des gratuités et packs ne sont pas supposées compatibles.",
+    "Une absence de ligne reste inconnue dans le revenu observé; le scénario zéro est conditionnel à une extraction complète.",
+    "Mars 2018 et les semaines de bord sont exclus comme références.",
+    "Les épisodes sont des activations observées par code et non des périodes commerciales certaines.",
+    "Fenêtres avant/après : 4 semaines; tolérance de 0 semaine(s) sans activation entre observations.",
+    "Les épisodes peuvent se chevaucher: leurs revenus descriptifs ne sont pas additifs.",
+    "Les lags utilisent seulement des semaines antérieures; les lags après promotion peuvent être affectés par elle.",
+    "La référence stricte exclut les signaux promo observés au niveau du client la même semaine; aucune garantie d'absence de promotion.",
+    "Aucune marge/coût ou preuve causale n'est disponible."
+  ]
+}

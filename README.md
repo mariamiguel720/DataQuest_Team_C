@@ -6,20 +6,18 @@ A Streamlit decision-support app for one Sales Manager question:
 
 It gives a Keep / Modify / Stop verdict per brand, channel and mechanic, and a simulator for planning new promotions. Available in English, Portuguese, French and Arabic, with dark and light themes.
 
-## Data is not included
+## Data
 
-Raw and processed ArteDrink data is confidential and excluded by `.gitignore`, as are the scored tables and model binary in `artifacts/`. Only `artifacts/metrics.json` (model quality, no revenue totals or customer identifiers) is committed. Never force-add these files.
+This repository includes the processed ArteDrink tables (`data/processed_v2/`) and the trained model and scored tables (`artifacts/`), so the app runs straight after cloning. The data is confidential: keep the repository private.
 
 ## Run it
 
-1. Place the gold tables in `data/processed_v2/gold/`. The model needs `fact_sales.csv`, `mart_model_features.csv`, `fact_promotion_episodes.csv` and `dim_date.csv`.
-2. Install, train (about 20 seconds) and start:
-
 ```bash
 pip install -r requirements.txt
-python src/model.py
 streamlit run app/streamlit_app.py
 ```
+
+To retrain after changing the data or the model (about 20 seconds), run `python src/model.py`.
 
 On macOS, XGBoost needs OpenMP (`brew install libomp`). Without XGBoost, training falls back to scikit-learn models.
 
@@ -31,7 +29,8 @@ app/streamlit_app.py   dashboard: summary, data exploration, performance, simula
 app/explore.py         data exploration tab
 app/i18n.py            EN / PT / FR / AR strings
 app/theme.py           themes, RTL styles, chart styling
-artifacts/             metrics.json (committed), model and scored tables (ignored)
+artifacts/             trained model, scored tables and metrics.json
+data/processed_v2/     processed source tables
 .streamlit/config.toml default theme
 ```
 

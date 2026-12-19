@@ -1,20 +1,6 @@
-# Confidential data: never commit
-ArteDrink_Data/
-data/processed_v2/
-*.csv
-*.parquet
-*.xlsx
-*.xls
-*.duckdb
-*.db
-
 # Secrets
 .env
 .streamlit/secrets.toml
-
-# Model binaries
-artifacts/*.pkl
-artifacts/*.joblib
 
 # Python / OS
 __pycache__/
