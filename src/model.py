@@ -121,7 +121,7 @@ def build_cycles(s: pd.DataFrame) -> pd.DataFrame:
 
     last_anchor = LAST_WEEK - pd.Timedelta(weeks=HORIZON - 1)
     df = df[df.period_within_bounds & (df.week_start <= last_anchor) & df.net4.notna()].copy()
-    df["net1"], df["net4"] = df.net1.clip(lower=0), df.net4.clip(lower=0)
+    # Keep signed net1/net4 intact for reporting; clip(lower=0) is applied only inside Poisson targets.
     df["later_disc"] = (df.disc4 - df.disc1).clip(lower=0)
 
     # Non-overlapping cycles: next anchor is the first purchase after the window closes.
@@ -152,7 +152,7 @@ class Baseline:
         # Same cap for promoted and control outcomes, otherwise lift is biased upward.
         self.levels, self.features = levels, features
         tr = df[df.mechanic == "none"]
-        y = tr[target].clip(upper=df[target].quantile(WINSOR))
+        y = tr[target].clip(lower=0, upper=df[target].quantile(WINSOR))
         self.gbm = HistGradientBoostingRegressor(
             loss="poisson", max_iter=200, learning_rate=.05, max_leaf_nodes=12,
             min_samples_leaf=30, l2_regularization=5, random_state=SEED,
@@ -227,7 +227,7 @@ def candidates() -> dict:
 
 
 def uplift_xy(df, levels, cap):
-    ratio = (df.net4.clip(upper=cap) / df.baseline)
+    ratio = (df.net4.clip(lower=0, upper=cap) / df.baseline)
     return encode(df, UPLIFT_FEATURES, levels), ratio, df.baseline.to_numpy()
 
 
@@ -318,6 +318,46 @@ def segment_table(cyc, by, margin, credit=1.0, min_cycles=20, min_customers=5, d
     return pd.DataFrame(rows, columns=cols)
 
 
+def test1_baseline_table(cyc, margin, credit=1.0, min_cycles=20, min_customers=5):
+    """Test 1: compare verdicts under a simple control-mean baseline vs. calibrated Poisson GBM."""
+    ctl = cyc[(cyc.mechanic == "none") & (cyc.actual >= 0)]
+    if ctl.empty:
+        return pd.DataFrame()
+    brand_mean = ctl.groupby("brand")["actual"].mean().to_dict()
+    global_mean = float(ctl["actual"].mean())
+    cb = ctl.groupby(["customer", "brand"])["actual"].agg(s="sum", n="size").reset_index()
+    cb["b_prior"] = cb["brand"].map(brand_mean).fillna(global_mean)
+    cb["base_naive"] = np.maximum((cb["s"] + SHRINK * cb["b_prior"]) / (cb["n"] + SHRINK), 20.0)
+
+    d = cyc[(cyc.mechanic != "none") & cyc.supported].merge(
+        cb[["customer", "brand", "base_naive"]], on=["customer", "brand"], how="left"
+    )
+    if d.empty:
+        return pd.DataFrame()
+    d["base_naive"] = d["base_naive"].fillna(d["brand"].map(brand_mean)).fillna(global_mean)
+    d_naive = d.assign(baseline=d["base_naive"], uplift=d["actual"] - d["base_naive"])
+
+    seg_a = segment_table(d_naive, ["brand", "channel", "mechanic"], margin, credit,
+                          min_cycles=min_cycles, min_customers=min_customers)
+    seg_b = segment_table(d, ["brand", "channel", "mechanic"], margin, credit,
+                          min_cycles=min_cycles, min_customers=min_customers)
+    m = seg_a[["brand", "channel", "mechanic", "cycles", "lift", "net", "verdict"]].merge(
+        seg_b[["brand", "channel", "mechanic", "lift", "net", "verdict"]],
+        on=["brand", "channel", "mechanic"], suffixes=("_naive", "_gbm"),
+    )
+    m = m[(m.verdict_naive != "insufficient") & (m.verdict_gbm != "insufficient")].copy()
+
+    def _stab(r):
+        if r.verdict_naive == r.verdict_gbm and r.verdict_gbm in ("keep", "stop"):
+            return "holds"
+        if {r.verdict_naive, r.verdict_gbm} == {"keep", "stop"} or (r.lift_naive * r.lift_gbm < 0):
+            return "reverses"
+        return "uncertain"
+
+    m["stability"] = m.apply(_stab, axis=1)
+    return m.sort_values(["stability", "net_gbm"], ascending=[True, False]).reset_index(drop=True)
+
+
 def cannibalization(cyc, draws=1000):
     """Change in the customer's other-brand purchases over the cycle, with a 90% interval.
 
@@ -350,7 +390,8 @@ def simulate(bundle, cyc, brand, channel, mechanic, depth, cycles, participation
     if len(ctx) < 10:
         return None
     ref = cyc[(cyc.mechanic == mechanic) & cyc.supported]
-    list_cost = (ref.depth / (1 - ref.depth) * ref.actual).sum()
+    # ref.cost spans the 4-week cycle, so coverage scales the depth ratio consistently against 4-week (base + uplift).
+    list_cost = (ref.depth / (1 - ref.depth) * ref.actual.clip(lower=0)).sum()
     coverage = float(np.clip(ref.cost.sum() / max(list_cost, 1e-9), 0, 1.5))
     base = ctx.baseline.sum() / (52 / HORIZON) * participation
     lifts = []
@@ -362,13 +403,16 @@ def simulate(bundle, cyc, brand, channel, mechanic, depth, cycles, participation
         lifts.append(float(np.average(r, weights=ctx.baseline)) - 1)
     lift = np.array(lifts)
     uplift = base * lift
-    cost = depth / (1 - depth) * (base + uplift) * coverage
+    c_rate = depth / (1 - depth) * coverage
+    cost = c_rate * (base + uplift)
     net = economics(uplift, cost, margin, credit)
+    # Closed-form break-even lift independent of predicted lift: solves margin*(u + c*(1+u)) - c*(1+u) = 0.
+    denom = margin - (1 - margin) * c_rate
+    be_lift = float((1 - margin) * c_rate / denom) if denom > 1e-9 else np.nan
     return dict(lift=credit * float(lift.mean()), lifts=credit * lift, baseline=base * cycles,
                 uplift=credit * float(uplift.sum()), cost=float(cost.sum()), net=float(net.sum()),
                 roi=float(net.sum() / cost.sum()) if cost.sum() > 0 else np.nan, contexts=len(ctx),
-                # Lift at which net impact is zero for this cost.
-                breakeven_lift=float(cost.sum() * (1 - margin) / margin / (base * cycles)),
+                breakeven_lift=be_lift,
                 similar=int(((ref.brand == brand) & (ref.channel == channel)
                              & ((ref.depth - depth).abs() <= .015)).sum()))
 
@@ -430,7 +474,9 @@ def main():
             "other_actual", "other_baseline"]
     cyc[keep].to_pickle(ART / "cycles.pkl")
 
-    weekly = s.assign(promo_net=s.net_revenue_mad.where(s.mechanic != "none", 0.0))
+    # Exclude partial March 2018 overlap so Tab 1 KPIs match the stated exclusion rule.
+    s_full = s[s.week_start <= LAST_WEEK]
+    weekly = s_full.assign(promo_net=s_full.net_revenue_mad.where(s_full.mechanic != "none", 0.0))
     weekly = weekly.groupby(["week_start", "brand", "channel", "mechanic"]).agg(
         net=("net_revenue_mad", "sum"), discount=("discount_mad", "sum"),
         rows=("net_revenue_mad", "size")).reset_index()

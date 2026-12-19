@@ -17,8 +17,8 @@ for p in (str(ROOT), str(ROOT / "app")):
 
 import explore  # noqa: E402
 from i18n import LANGS, translator  # noqa: E402
-from src.model import (ART, MECHANICS, cannibalization, economics, repurchase_rate,  # noqa: E402
-                       segment_table, simulate)
+from src.model import (ART, LAST_WEEK, MECHANICS, cannibalization, economics, repurchase_rate,  # noqa: E402
+                       segment_table, simulate, test1_baseline_table)
 from theme import FAMILY, THEMES, css, style_fig  # noqa: E402
 
 st.set_page_config(page_title="ArteDrink", page_icon="🥤", layout="wide")
@@ -37,6 +37,15 @@ def load():
 def segments(_cyc, sig, by, margin, credit, **kw):
     """`sig` identifies the filter selection behind the unhashed `_cyc`."""
     return segment_table(_cyc, list(by), margin, credit, **kw)
+
+
+@st.cache_data(show_spinner=False)
+def sim_depth_curve(_bundle, _cycles, brand, channel, mechanic, cycles_n, participation, margin, credit):
+    grid = np.arange(.05, .2501, .01)
+    nets = [simulate(_bundle, _cycles, brand, channel, mechanic, float(d),
+                     cycles=cycles_n, participation=participation, margin=margin, credit=credit)["net"]
+            for d in grid]
+    return grid, nets
 
 
 def sticky(widget, label, *args, key, default, **kw):
@@ -62,6 +71,8 @@ if not all((ART / f).exists() for f in ("cycles.pkl", "weekly.pkl", "model.pkl",
     st.error(t("missing"))
     st.stop()
 cycles, weekly, bundle, metrics, (eda, episodes, calendar) = load()
+# Exclude weeks touching incomplete March 2018 from KPI totals to stay consistent with limit c_6.
+weekly = weekly[weekly.week_start <= LAST_WEEK].copy()
 BRANDS, CHANNELS = bundle["levels"]["brand"], bundle["levels"]["channel"]
 ch_name = lambda c: t(c.lower())  # noqa: E731
 
@@ -243,7 +254,7 @@ with tab1:
                  t("cost") + " (MAD)", t("eff"), t("net") + " (MAD)", t("p_profit")]
 
         def seg_rows(v):
-            return [[chip(r.verdict), f"<b>{r.brand}</b>", escape(ch_name(r.channel)), escape(t(r.mechanic)), r.cycles,
+            return [[chip(r.verdict), f"<b>{escape(str(r.brand))}</b>", escape(ch_name(r.channel)), escape(t(r.mechanic)), r.cycles,
                      pct(r.lift, sign=True), num(r.uplift, True), num(r.cost),
                      f"{r.efficiency:.1f}" if pd.notna(r.efficiency) else "–", num(r.net, True), prob(r.p_profit)]
                     for r in v.itertuples()]
@@ -373,8 +384,7 @@ with tab4:
             if len(h) and h.iloc[0].cycles >= 10:
                 r = h.iloc[0]
                 st.caption(t("sim_hist", lift=pct(r.lift, sign=True), lo=pct(r.lift_lo, sign=True), hi=pct(r.lift_hi, sign=True), n=r.cycles))
-            grid = np.arange(.05, .2501, .01)
-            nets = [simulate(bundle, cycles, s_brand, s_ch, s_mech, float(d), **args)["net"] for d in grid]
+            grid, nets = sim_depth_curve(bundle, cycles, s_brand, s_ch, s_mech, args["cycles"], args["participation"], args["margin"], args["credit"])
             fig = go.Figure(go.Scatter(x=grid, y=nets, mode="lines", line=dict(color=C["free"], width=2), showlegend=False,
                                        hovertemplate="%{x:.0%}: %{y:,.0f} MAD<extra></extra>"))
             fig.add_scatter(x=[s_depth], y=[sim["net"]], mode="markers+text", text=[t("your_choice")], textposition="top center",
@@ -445,8 +455,21 @@ with tab6:
         st.caption(t("cov_note"))
     with b:
         st.subheader(t("c_t"))
-        share = weekly.loc[weekly.mechanic == "uncoded", "discount"].sum() / weekly.discount.sum()
-        st.markdown("\n".join(f"- {t(f'c_{i}', x=pct(share)) if i == 3 else t(f'c_{i}')}" for i in range(1, 8)))
+        share = weekly.loc[weekly.mechanic == "uncoded", "discount"].sum() / weekly.discount.sum() if weekly.discount.sum() else np.nan
+        st.markdown("\n".join(f"- {t(f'c_{i}', x=pct(share)) if i == 3 else t(f'c_{i}')}" for i in range(1, 10)))
+    t1 = test1_baseline_table(cyc, margin, credit)
+    if len(t1):
+        st.subheader(t("t1_title"))
+        stab_color = {"holds": "keep", "uncertain": "modify", "reverses": "stop"}
+        table(
+            [t("brand"), t("channel"), t("mechanic"), t("cycles"), t("t1_base_a"), t("t1_base_b"), t("t1_status")],
+            [[escape(str(r.brand)), escape(ch_name(r.channel)), escape(t(r.mechanic)), r.cycles,
+              f"{pct(r.lift_naive, sign=True)} ({t(r.verdict_naive)})",
+              f"{pct(r.lift_gbm, sign=True)} ({t(r.verdict_gbm)})",
+              chip(stab_color[r.stability], t(r.stability))] for r in t1.itertuples()],
+            3,
+        )
+        st.caption(t("t1_note"))
     if T is not None:
         raw = cyc[(cyc.mechanic != "none") & cyc.supported][["uplift", "cost"]].sum()
         xs = np.arange(0, 1.01, .1)
