@@ -12,16 +12,19 @@ The raw data is confidential and is not part of the submission. From this folder
 
 ```bash
 pip install -r requirements.txt
-python src/prepare.py --data "PATH/TO/SUPPLIED/data"
-python src/model.py
+python run.py --data "PATH/TO/SUPPLIED/data"
 streamlit run app/streamlit_app.py
 ```
 
-1. `prepare.py` finds `sales_rows.csv` and `calendar_events.csv` anywhere in the supplied folder, cleans them and writes `data/prepared/`.
-2. `model.py` retrains the ML models **and** the rule-based baselines, runs both tests and writes every precomputed result to `artifacts/`.
-3. The app reads `artifacts/` and recalculates the outputs for each selection.
+`run.py` does three steps, in under a minute. Each one can also be run alone:
 
-Steps 1 and 2 take under a minute. Rerun step 2 alone to regenerate the models, the baselines and all precomputed results. The random seed is fixed, so the numbers are the same each time.
+1. `python src/prepare.py --data ...` finds `sales_rows.csv` and `calendar_events.csv` anywhere in the supplied folder, cleans them and writes `data/prepared/`.
+2. `python src/audit.py --data ...` checks that no sale was lost or changed and compares the sales with the invoices. It stops if a check fails.
+3. `python src/model.py` retrains the ML models **and** the rule-based baselines, runs both tests and writes every precomputed result to `artifacts/`.
+
+The app reads `artifacts/` and recalculates the outputs for each selection. The random seed is fixed, so the numbers are the same each time.
+
+To check the installation: `python -m unittest discover -s tests -v`
 
 On macOS, XGBoost needs OpenMP (`brew install libomp`). Without XGBoost, training falls back to scikit-learn models and the simulator's numbers change slightly.
 
@@ -30,7 +33,9 @@ To build the submission file without any data: `python src/package.py`.
 ## Structure
 
 ```
+run.py                 rebuilds everything from the supplied folder
 src/prepare.py         supplied files to clean tables
+src/audit.py           checks against the supplied files and the invoices
 src/model.py           training, rule baselines, both tests, decision and simulation logic
 src/package.py         builds the submission zip without data
 src/eda.py             descriptive calculations shared by the app and the EDA notebook
@@ -39,6 +44,7 @@ app/explore.py         data exploration tab
 app/i18n.py            EN / PT / FR / AR strings
 app/theme.py, brand.py themes, chart styling, ArteDrink concept mark
 notebooks/             01_data_overview and 02_exploratory_analysis, see below
+tests/                 automated checks, including the app in four languages
 artifacts/             trained model and precomputed results (rebuilt by model.py)
 ```
 
@@ -62,12 +68,24 @@ Both are saved with their results, so they can be read without running them. The
 | | NIR (MAD) | 90% range | Decision |
 |---|---|---|---|
 | All measured cycles | +1.00M | 0.61M to 1.36M | |
+| SLV % discount, indirect | +209k | 70k to 354k | Extend |
 | SLV free goods, indirect | +168k | 12k to 368k | Extend |
 | SLV free goods, direct | -22k | -42k to -5k | End |
 
 Of 22 promotions with enough evidence: 12 Extend, 9 Modify, 1 End.
 
-**Test 1, a different comparison.** Replacing the ML reference with each customer's simple average, 19 of 22 decisions hold, 3 are uncertain and none reverses. SLV free goods: indirect +348k, direct -115k.
+**Test 1, a different comparison.** Same KPI and same rule, two other references:
+
+| Reference for normal sales | Hold | Uncertain | Reverse | Cannot be checked |
+|---|---|---|---|---|
+| The customer's simple average | 19 | 3 | 0 | 0 |
+| The same customer and brand in the same season | 9 | 5 | 0 | 8 |
+
+"Same season" means unpromoted cycles launched within 6 weeks of the same time of year, with the same Ramadan and Eid status. A promotion is checked only with at least 3 of them. There is no fallback to another average, because that would hide what cannot be checked.
+
+- **SLV % discount, indirect: holds both times.** +209k in total. On the 110 of 164 cycles that can be checked: +85k (37k to 122k).
+- **SLV free goods, indirect: holds against the average (+348k), not confirmed against the season.** On the 64 of 136 cycles that can be checked, the result is -23k (-74k to 18k). The ML reference also gives only +1k there, so most of the gain sits in cycles that cannot be checked.
+- **SLV free goods, direct: holds against the average (-115k).** Only 11 of 112 cycles can be checked against the season.
 
 **Test 2, ML against fixed rules.** Trained on the past, tested from July 2017 with a 4-week gap.
 
@@ -89,4 +107,4 @@ We use ML here because NIR is a total, and the median's error on the total would
 - Net revenue appears to include 20% VAT (VAT is one sixth of invoice amounts). To be confirmed.
 - There is no cost or margin in the data, so nothing here is profit.
 - 51% of discount value has no promo code and may be contractual. It is shown as its own type.
-- Weeks without a sales row count as zero sales. March 2018 is incomplete and excluded.
+- Weeks without a sales row count as zero sales. Only 1.5% of them have an invoice for that brand that is missing from the sales file. Still, 1,256 of 12,313 invoices (13% of invoiced value) are not in the sales file. March 2018 is incomplete and excluded.

@@ -1,0 +1,19 @@
+{
+  "checks": {
+    "Every sales row is kept": true,
+    "Net revenue unchanged": true,
+    "Discounts unchanged": true,
+    "Packs unchanged": true,
+    "Free units unchanged": true,
+    "One row per customer, brand and week": true,
+    "Every sale has an invoice": true
+  },
+  "sales_rows": 29204,
+  "return_rows": 421,
+  "invoices": 12313,
+  "invoices_missing": 1256,
+  "invoices_missing_value_share": 0.12742249738980582,
+  "empty_week_share": 0.7210026241969053,
+  "empty_weeks_with_hidden_invoice": 0.014633901453349732,
+  "empty_weeks_bought_other_brand": 0.6048846607595573
+}

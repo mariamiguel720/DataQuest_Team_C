@@ -45,6 +45,8 @@ WINSOR = 0.995
 SEED = 42
 MIN_CONTROLS = 8                              # non-promo anchor weeks needed to measure lift
 SHRINK = 5                                    # pseudo-observations in the customer-brand factor
+SEASON_WEEKS = 6                              # same season = launch within 6 weeks, whatever the year
+MIN_SEASON_REFS = 3                           # same-season unpromoted cycles needed to check one promotion
 MECHANICS = ["pct_article", "pct_basket", "free_article", "free_basket", "uncoded"]
 
 HISTORY = [
@@ -360,13 +362,14 @@ def segment_table(cyc, by, margin, credit=1.0, min_cycles=20, min_customers=5, d
                      "lift": nir / base, "lift_lo": lift_lo, "lift_hi": lift_hi,
                      "own_lift": own / base, "own_lo": own_lo, "own_hi": own_hi,
                      "cost_rate": cost / base, "roi": net / cost if cost > 0 else np.nan,
+                     "overlap": float(g.later_promo.mean()) if "later_promo" in g else np.nan,
                      "p_profit": float((economics(nir_b, b[:, 2], margin) > 0).mean()),
                      # No margin below 100% can pay back an offer that loses revenue.
                      "breakeven_margin": cost / (nir + cost) if nir > 0 else np.nan,
                      "verdict": verdict_of(lo, hi) if enough else "insufficient"})
     cols = list(by) + ["cycles", "customers", "baseline", "uplift", "own", "other_loss", "cost", "net", "lift", "lift_lo",
                        "lift_hi", "own_lift", "own_lo", "own_hi", "nir_lo", "nir_hi", "spike", "dip", "dip_lo", "dip_hi",
-                       "efficiency", "cost_rate", "roi", "p_profit", "breakeven_margin", "verdict"]
+                       "efficiency", "cost_rate", "roi", "overlap", "p_profit", "breakeven_margin", "verdict"]
     return pd.DataFrame(rows, columns=cols)
 
 
@@ -412,6 +415,59 @@ def test1_baseline_table(cyc, controls, margin, credit=1.0):
     m = m.join(m.apply(dependence, axis=1))
     rank = {"keep": 0, "modify": 1, "stop": 2}
     return m.assign(o=m.verdict_gbm.map(rank)).sort_values(["o", "uplift_gbm"], ascending=[True, False]).drop(columns="o").reset_index(drop=True)
+
+
+def seasonal_reference(cyc, controls):
+    """Average unpromoted cycle of the same customer and brand in the same season, for each row of `cyc`.
+
+    Same season: launched within SEASON_WEEKS of the same time of year, with the same Ramadan and Eid status.
+    Returns (reference, number of cycles behind it). The reference is missing below MIN_SEASON_REFS: no
+    fallback to another average, which would hide that the season cannot be checked.
+    """
+    cols = ["customer", "brand", "iso_week", "ramadan_days", "eid_days"]
+    ctl = controls.loc[(controls.mechanic == "none") & (controls.actual >= 0), [*cols, "actual"]]
+    m = cyc[cols].assign(row=np.arange(len(cyc))).merge(ctl, on=["customer", "brand"], suffixes=("", "_c"))
+    gap = (m.iso_week - m.iso_week_c).abs()
+    same = ((np.minimum(gap, 52 - gap) <= SEASON_WEEKS) & ((m.ramadan_days > 0) == (m.ramadan_days_c > 0))
+            & ((m.eid_days > 0) == (m.eid_days_c > 0)))
+    g = m[same].groupby("row").actual.agg(["mean", "size"]).reindex(range(len(cyc)))
+    n = g["size"].fillna(0).astype(int)
+    ref = g["mean"].clip(lower=20.0).where(n >= MIN_SEASON_REFS)
+    return pd.Series(ref.to_numpy(), index=cyc.index), pd.Series(n.to_numpy(), index=cyc.index)
+
+
+def test1_season_table(cyc, controls, margin, credit=1.0):
+    """Test 1, second comparison: could the season explain the result?
+
+    Scores the ML reference and the same-season reference on the same cycles, those with enough same-season
+    purchases. Status compares the same-season verdict with the app's decision; "unchecked" means too few cycles.
+    """
+    by = ["brand", "channel", "mechanic"]
+    d = cyc[(cyc.mechanic != "none") & cyc.supported]
+    full = segment_table(d, by, margin, credit)
+    full = full[full.verdict != "insufficient"]
+    if full.empty:
+        return pd.DataFrame()
+    ref, _ = seasonal_reference(d, controls)
+    some = d[ref.notna()]
+    season = some.assign(baseline=ref, uplift=some.actual - ref)
+    m = full[[*by, "cycles", "uplift", "verdict"]]
+    for name, x in (("same", some), ("season", season)):
+        t = segment_table(x, by, margin, credit)[[*by, "cycles", "uplift", "nir_lo", "nir_hi", "verdict"]]
+        m = m.merge(t, how="left", on=by, suffixes=("", f"_{name}"))
+    m["cycles_season"] = m.cycles_season.fillna(0).astype(int)
+    m["verdict_season"] = m.verdict_season.fillna("insufficient")
+
+    def status(r):
+        if r.verdict_season == "insufficient":
+            return "unchecked"
+        if r.verdict_season == r.verdict:
+            return "holds"
+        return "reverses" if {r.verdict_season, r.verdict} == {"keep", "stop"} else "uncertain"
+
+    m["status"] = m.apply(status, axis=1)
+    rank = {"keep": 0, "modify": 1, "stop": 2}
+    return m.assign(o=m.verdict.map(rank)).sort_values(["o", "uplift"], ascending=[True, False]).drop(columns="o").reset_index(drop=True)
 
 
 def cannibalization(cyc, draws=1000):

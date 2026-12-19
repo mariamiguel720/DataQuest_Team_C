@@ -19,7 +19,7 @@ import explore  # noqa: E402
 from brand import mark, shelf  # noqa: E402
 from i18n import LANGS, translator  # noqa: E402
 from src.model import (ART, LAST_WEEK, MECHANICS, cannibalization, economics, net_of_losses, nir_parts,  # noqa: E402
-                       occasion_mask, repurchase_rate, segment_table, simulate, test1_baseline_table)
+                       occasion_mask, repurchase_rate, segment_table, simulate, test1_baseline_table, test1_season_table)
 from theme import FAMILY, THEMES, css, style_fig  # noqa: E402
 
 st.set_page_config(page_title="ArteDrink", page_icon="💧", layout="wide")
@@ -31,7 +31,8 @@ def load():
     with open(ART / "model.pkl", "rb") as f:
         bundle = pickle.load(f)
     eda = [pd.read_pickle(ART / f"{n}.pkl") for n in ("eda", "episodes", "calendar")]
-    return cyc, weekly, bundle, json.loads((ART / "metrics.json").read_text()), eda
+    audit = json.loads((ART / "audit.json").read_text()) if (ART / "audit.json").exists() else None
+    return cyc, weekly, bundle, json.loads((ART / "metrics.json").read_text()), eda, audit
 
 
 @st.cache_data(show_spinner=False)
@@ -43,6 +44,11 @@ def segments(_cyc, sig, by, margin, credit, **kw):
 @st.cache_data(show_spinner=False)
 def test1(_cyc, _controls, sig, margin, credit):
     return test1_baseline_table(_cyc, _controls, margin, credit)
+
+
+@st.cache_data(show_spinner=False)
+def test1_season(_cyc, _controls, sig, margin, credit):
+    return test1_season_table(_cyc, _controls, margin, credit)
 
 
 @st.cache_data(show_spinner=False)
@@ -83,7 +89,7 @@ if not all((ART / f).exists() for f in ("cycles.pkl", "weekly.pkl", "model.pkl",
                                            "episodes.pkl", "calendar.pkl")):
     st.error(t("missing"))
     st.stop()
-cycles, weekly, bundle, metrics, (eda, episodes, calendar) = load()
+cycles, weekly, bundle, metrics, (eda, episodes, calendar), audit = load()
 # Exclude weeks touching incomplete March 2018 from KPI totals to stay consistent with limit c_6.
 weekly = weekly[weekly.week_start <= LAST_WEEK].copy()
 eda = eda[eda.week_start <= LAST_WEEK]
@@ -193,6 +199,8 @@ def seg_name(r):
 seg = segments(seg_cyc, SIG + (together,), ("brand", "channel", "mechanic"), margin, credit)
 tot = segments(cyc.assign(all="all"), SIG, ("all",), margin, credit)
 T = tot.iloc[0] if len(tot) else None
+# Both comparisons always use every unpromoted cycle of the portfolio, so no filter can empty them.
+season = test1_season(seg_cyc, cycles, SIG + (together,), margin, credit)
 promo_wk = wk[wk.mechanic.isin(f_mech or MECHANICS)]
 all_disc = wk.discount.sum()
 uncoded_share = wk.loc[wk.mechanic == "uncoded", "discount"].sum() / all_disc if all_disc else np.nan
@@ -240,10 +248,20 @@ with tab1:
         st.caption(t("coverage", n=f"{int((is_p & cyc.supported).sum()):,}", m=f"{int(is_p.sum()):,}"))
 
         st.subheader(t("actions"))
-        good = seg[seg.verdict == "keep"].sort_values("net", ascending=False)
+        # Lead with an offer that also passes the same-season check, then by hypothetical net impact.
+        good = seg[seg.verdict == "keep"]
+        passed = season[season.status == "holds"] if len(season) else season
+        passed = set(zip(passed.brand, passed.channel, passed.mechanic)) if len(passed) else set()
+        good = good.assign(passed=[k in passed for k in zip(good.brand, good.channel, good.mechanic)]).sort_values(
+            ["passed", "net"], ascending=False)
         mid = seg[seg.verdict == "modify"].sort_values("cost", ascending=False)
         bad = seg[seg.verdict == "stop"].sort_values("net")
         cards = []
+
+        def season_line(r):
+            """Plain-language result of the same-season check for one promotion."""
+            q = season[(season.brand == r.brand) & (season.channel == r.channel) & (season.mechanic == r.mechanic)]
+            return " " + t(f"sc_{q.iloc[0].status}", n=q.iloc[0].cycles_season, m=q.iloc[0].cycles) if len(q) else ""
 
         def card(color, label, name, body):
             head = f"<h4>{escape(name)}</h4>" if name else ""
@@ -251,7 +269,7 @@ with tab1:
 
         if len(good):
             r = good.iloc[0]
-            card("keep", t("scale"), seg_name(r), t("a_scale", nir=mad(r.uplift, True), lo=mad(r.nir_lo, True), hi=mad(r.nir_hi, True), be=pct(r.breakeven_margin)))
+            card("keep", t("scale"), seg_name(r), t("a_scale", nir=mad(r.uplift, True), lo=mad(r.nir_lo, True), hi=mad(r.nir_hi, True), be=pct(r.breakeven_margin)) + season_line(r))
         else:
             card("keep", t("scale"), "", t("a_none_scale"))
         if len(mid):
@@ -260,12 +278,12 @@ with tab1:
                        & (good.roi > r.roi)].sort_values("roi", ascending=False)
             advice = t("a_switch", alt=t(alt.iloc[0].mechanic)) if len(alt) else t("a_tighten")
             card("modify", t("redesign"), seg_name(r), t("a_redesign", nir=mad(r.uplift, True), lo=mad(r.nir_lo, True),
-                 hi=mad(r.nir_hi, True), cost=mad(r.cost)) + " " + advice)
+                 hi=mad(r.nir_hi, True), cost=mad(r.cost)) + " " + advice + season_line(r))
         else:
             card("modify", t("redesign"), "", t("a_none_redesign"))
         if len(bad):
             r = bad.iloc[0]
-            card("stop", t("stop"), seg_name(r), t("a_stop", nir=mad(r.uplift, True), lo=mad(r.nir_lo, True), hi=mad(r.nir_hi, True), spike=mad(r.spike, True)))
+            card("stop", t("stop"), seg_name(r), t("a_stop", nir=mad(r.uplift, True), lo=mad(r.nir_lo, True), hi=mad(r.nir_hi, True), spike=mad(r.spike, True)) + season_line(r))
         else:
             card("stop", t("stop"), "", t("a_none_stop"))
         st.markdown(f'<div class="ad-acts">{"".join(cards)}</div>', unsafe_allow_html=True)
@@ -285,15 +303,23 @@ with tab1:
         order = {"keep": 0, "modify": 1, "stop": 2, "insufficient": 3}
         view = seg.assign(o=seg.verdict.map(order)).sort_values(["o", "net"], ascending=[True, False])
         heads = [t("verdict"), t("brand"), t("channel"), t("mechanic"), t("cycles"), t("lift"), "NIR (MAD)",
-                 t("cost") + " (MAD)", t("eff"), t("net") + " (MAD)", t("p_profit")]
+                 t("cost") + " (MAD)", t("eff"), t("net") + " (MAD)", t("p_profit"), t("overlap")]
 
         def seg_rows(v):
             return [[chip(r.verdict), f"<b>{escape(str(r.brand))}</b>", escape(ch_name(r.channel)), escape(t(r.mechanic)), r.cycles,
                      pct(r.lift, sign=True), num(r.uplift, True), num(r.cost),
-                     f"{r.efficiency:.1f}" if pd.notna(r.efficiency) else "–", num(r.net, True), prob(r.p_profit)]
+                     f"{r.efficiency:.1f}" if pd.notna(r.efficiency) else "–", num(r.net, True), prob(r.p_profit), pct(r.overlap)]
                     for r in v.itertuples()]
         if judged:
             table(heads, seg_rows(view[view.verdict != "insufficient"]), 4)
+            out = view[["brand", "channel", "mechanic", "verdict", "cycles", "customers", "uplift", "nir_lo", "nir_hi", "cost", "overlap"]].rename(
+                columns={"uplift": "nir_mad", "nir_lo": "nir_low_mad", "nir_hi": "nir_high_mad", "cost": "promo_cost_mad",
+                         "overlap": "share_followed_by_promotion"})
+            out["verdict"] = out.verdict.replace({"keep": "extend", "stop": "end"})
+            if len(season):
+                out = out.merge(season[["brand", "channel", "mechanic", "status", "cycles_season"]].rename(
+                    columns={"status": "season_check", "cycles_season": "season_cycles_checked"}), how="left", on=["brand", "channel", "mechanic"])
+            st.download_button(t("export"), out.round(3).to_csv(index=False).encode("utf-8-sig"), "artedrink_decisions.csv", "text/csv")
         rest = view[view.verdict == "insufficient"]
         if len(rest):
             with st.expander(f'{t("insufficient")} ({len(rest)})'):
@@ -391,7 +417,6 @@ with tab3:
                 plot(fig, f"by_{dim}")
         st.caption(t("ci_note"))
 
-        # Reference A always uses every unpromoted cycle, so no filter can empty this table.
         t1 = test1(seg_cyc, cycles, SIG + (together,), margin, credit)
         if len(t1):
             st.subheader(t("t1_title"))
@@ -404,6 +429,18 @@ with tab3:
                   f"{num(r.uplift_naive, True)} ({t(r.verdict_naive)})", f"{num(r.uplift_gbm, True)} ({t(r.verdict_gbm)})",
                   pct(r.top_share), f"{int(r.same_without_one)} / {r.customers}"] for r in t1.itertuples()], 4)
             st.caption(t("t1_note"))
+            if len(season):
+                st.markdown(f"#### {t('t1s_title')}")
+                n_of = season.status.value_counts()
+                note(t("t1s_sum", n=len(season), h=n_of.get("holds", 0), u=n_of.get("uncertain", 0), r=n_of.get("reverses", 0), x=n_of.get("unchecked", 0)))
+                table(
+                    [t(k) for k in ("brand", "channel", "mechanic", "t1_status", "t1s_cycles", "t1s_ml", "t1s_season", "range90")],
+                    [[f"<b>{escape(str(r.brand))}</b>", escape(ch_name(r.channel)), escape(t(r.mechanic)),
+                      chip(stab_color.get(r.status, "muted"), t(r.status)), f"{r.cycles_season} / {r.cycles}"]
+                     + (["–"] * 3 if r.status == "unchecked" else [num(r.uplift_same, True), f"{num(r.uplift_season, True)} ({t(r.verdict_season)})",
+                                                                   f"{num(r.nir_lo_season, True)} / {num(r.nir_hi_season, True)}"])
+                     for r in season.itertuples()], 4)
+                st.caption(t("t1s_note"))
 
 # -------------------------------------------------------- tab 4: simulator
 with tab4:
@@ -556,6 +593,13 @@ with tab6:
             [escape(t("cov_cyc")), f"{z['cycles']:,}"], [escape(t("cov_promo")), f"{z['promo_cycles']:,}"],
             [escape(t("cov_sup")), f"{z['supported_promo_cycles']:,}"]], 1)
         st.caption(t("cov_note"))
+        if audit:
+            table([t("au_t"), ""], [
+                [f'<div style="white-space:normal">{escape(t("au_checks"))}</div>', f"{sum(audit['checks'].values())} / {len(audit['checks'])}"],
+                [f'<div style="white-space:normal">{escape(t("au_missing"))}</div>', f"{audit['invoices_missing']:,} / {audit['invoices']:,}"],
+                [f'<div style="white-space:normal">{escape(t("au_empty"))}</div>', pct(audit["empty_week_share"])],
+                [f'<div style="white-space:normal">{escape(t("au_hidden"))}</div>', pct(audit["empty_weeks_with_hidden_invoice"], 1)]], 1)
+            st.caption(t("au_note", v=pct(audit["invoices_missing_value_share"])))
     with b:
         st.subheader(t("c_t"))
         later = cycles[(cycles.mechanic != "none") & cycles.supported].later_promo.mean()

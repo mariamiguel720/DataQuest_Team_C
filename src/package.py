@@ -9,7 +9,7 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-INCLUDE = ["README.md", "requirements.txt", ".streamlit/config.toml", "src/*.py", "app/*.py",
+INCLUDE = ["README.md", "requirements.txt", ".streamlit/config.toml", "run.py", "src/*.py", "app/*.py", "tests/*.py",
            "artifacts/metrics.json", "presentation/ArteDrink_KPI_dictionary.xlsx"]
 
 

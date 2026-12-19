@@ -51,7 +51,9 @@ def load_sales(folder: Path) -> pd.DataFrame:
 
 def build_calendar(folder: Path, first: pd.Timestamp, last: pd.Timestamp) -> pd.DataFrame:
     ev = pd.read_csv(find(folder, "calendar_events.csv"))
-    ev["date"] = pd.to_datetime(ev["date"], dayfirst=True)
+    # Supplied as 2015-03-23. Day-first (23/03/2015) is accepted too, in case the file was re-saved.
+    iso = ev["date"].str.match(r"\d{4}-").all()
+    ev["date"] = pd.to_datetime(ev["date"], format="ISO8601") if iso else pd.to_datetime(ev["date"], dayfirst=True)
     ev["event"] = ev["event"].str.strip()
     cal = pd.DataFrame({"date": pd.date_range(first, last)})
     cal["week_start"] = monday(cal.date)
