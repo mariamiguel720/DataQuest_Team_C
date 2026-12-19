@@ -33,10 +33,12 @@ To build the submission file without any data: `python src/package.py`.
 src/prepare.py         supplied files to clean tables
 src/model.py           training, rule baselines, both tests, decision and simulation logic
 src/package.py         builds the submission zip without data
+src/eda.py             descriptive calculations shared by the app and the EDA notebook
 app/streamlit_app.py   summary, data exploration, performance and Test 1, simulator, model and Test 2, method
 app/explore.py         data exploration tab
 app/i18n.py            EN / PT / FR / AR strings
 app/theme.py, brand.py themes, chart styling, ArteDrink concept mark
+notebooks/             EDA_dados (what the data is) and EDA_analise (what it says), in Portuguese
 artifacts/             trained model and precomputed results (rebuilt by model.py)
 ```
 

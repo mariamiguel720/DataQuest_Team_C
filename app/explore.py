@@ -4,8 +4,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-FULL_YEARS = (2015, 2016, 2017)
-LAST_FULL_WEEK = pd.Timestamp("2018-02-19")
+from src import eda
 
 
 def bars(x, y, color, text, C, style_fig, title, height=340, fmt=".0%"):
@@ -19,21 +18,6 @@ def bars(x, y, color, text, C, style_fig, title, height=340, fmt=".0%"):
     return fig
 
 
-def event_windows(cal):
-    """Event start and end per year, from the supplied calendar (not the historical one)."""
-    out = []
-    ram = cal[cal.is_ramadan]
-    for _, g in ram.groupby(ram.date.dt.year):
-        out.append(("ramadan", g.date.min(), g.date.max()))
-    for name, key in (("Eid al-Fitr", "fitr"), ("Eid al-Adha", "adha")):
-        e = cal[cal.event_names.fillna("").str.contains(name)]
-        for _, g in e.groupby(e.date.dt.year):
-            out.append((key, g.date.min(), g.date.max()))
-            if key == "adha":
-                out.append(("pre_adha", g.date.min() - pd.Timedelta(days=21), g.date.min() - pd.Timedelta(days=1)))
-    return out
-
-
 def render(d, episodes, cal, ui):
     """`ui` carries the translator, theme and drawing helpers of the main app."""
     t, C, plot, kpis, table = ui["t"], ui["C"], ui["plot"], ui["kpis"], ui["table"]
@@ -42,7 +26,7 @@ def render(d, episodes, cal, ui):
     if d.empty:
         st.info(t("empty"))
         return
-    d = d.assign(promo=d.net.where(d.mechanic != "none", 0.0))
+    d = eda.with_promo(d)
     rev = d.net.sum()
     a, b, c, e = st.tabs([t(f"e{i}") for i in range(1, 5)])
 
@@ -53,8 +37,8 @@ def render(d, episodes, cal, ui):
         n_inv = d.invoice.nunique()
         kpis([(t("k_revenue"), mad(rev), ""), (t("growth"), pct(growth, sign=True), "" if ui["full_years"] else t("growth_na")), (t("invoices"), num(n_inv), ""),
               (t("customers"), num(d.customer.nunique()), ""), (t("basket"), mad(rev / n_inv), "")])
-        w = d[d.week_start <= LAST_FULL_WEEK].groupby("week_start").net.sum().asfreq("7D", fill_value=0)
-        wins = event_windows(cal)
+        w = eda.weekly_revenue(d)
+        wins = eda.event_windows(cal)
         if len(w) > 1:
             fig = go.Figure(go.Scatter(x=w.index, y=w.values, mode="lines", line=dict(color=C["free"], width=2), name=t("wk_t"),
                                        hovertemplate="%{x|%d %b %Y}: %{y:,.0f} MAD<extra></extra>"))
@@ -70,12 +54,9 @@ def render(d, episodes, cal, ui):
             fig.update_yaxes(title="MAD", rangemode="tozero")
             plot(fig, "eda_week")
         left, right = st.columns(2)
-        full = d[d.date.dt.year.isin(FULL_YEARS)]
-        m = full.groupby([full.date.dt.month, full.date.dt.year]).net.sum().unstack()
-        m = m.loc[:, m.notna().sum() == 12]
+        idx = eda.season_index(d)
         with left:
-            if m.shape[1]:
-                idx = (m / m.mean()).mean(axis=1) * 100
+            if idx is not None:
                 names = t("months").split()
                 fig = go.Figure(go.Bar(x=names, y=idx.values, marker=dict(
                     color=[C["accent"] if v == idx.max() else C["neutral"] for v in idx], cornerradius=4), width=.65,
@@ -86,15 +67,7 @@ def render(d, episodes, cal, ui):
                 plot(fig, "eda_season")
                 st.caption(t("season_n"))
         with right:
-            iw = w / w.groupby(w.index.year).transform("median") * 100
-            rows = []
-            for key in ("ramadan", "fitr", "pre_adha", "adha"):
-                hit = np.zeros(len(iw), bool)
-                for k, s0, s1 in wins:
-                    if k == key:
-                        hit |= (iw.index + pd.Timedelta(days=6) >= s0) & (iw.index <= s1)
-                if hit.any():
-                    rows.append((t(key), float(iw[hit].mean())))
+            rows = [(t(k), v) for k, v in eda.event_index(w, wins).items()]
             if rows:
                 fig = bars([v for _, v in rows], [k for k, _ in rows], C["neutral"], [f"{v:.0f}" for _, v in rows], C, style_fig,
                            t("event_t"), fmt=".0f")
@@ -104,9 +77,7 @@ def render(d, episodes, cal, ui):
 
     # ------------------------------------------------------------ customers
     with b:
-        g = d.groupby("customer").agg(net=("net", "sum"), promo=("promo", "sum"), discount=("discount", "sum"),
-                                      channel=("channel", "first"), inv=("invoice", "nunique")).sort_values("net", ascending=False)
-        g["dep"] = (g.promo / g.net.where(g.net > 0)).clip(0, 1)
+        g = eda.by_customer(d)
         months = max((d.date.max() - d.date.min()).days / 30.44, 1)
         left, right = st.columns(2)
         with left:
@@ -134,19 +105,18 @@ def render(d, episodes, cal, ui):
             plot(fig, "eda_dep")
             st.caption(t("dep_n"))
         st.markdown(f"#### {t('chan_t')}" if g.channel.nunique() > 1 else "")
-        q = g.groupby("channel").agg(n=("net", "size"), net=("net", "sum"), promo=("promo", "sum"), disc=("discount", "sum"), inv=("inv", "sum"))
+        q = eda.by_channel(g)
         if len(q) > 1:
             q.loc["ALL"] = q.sum()
         table([t(x) for x in ("channel", "customers", "k_revenue", "per_cust", "freq", "basket", "k_depth", "dep")],
               [[f"<b>{ch_name(i)}</b>" if i == "ALL" else ch_name(i), num(r.n), mad(r.net), mad(r.net / r.n), f"{r.inv / r.n / months:.1f}", mad(r.net / r.inv),
-                pct(r.disc / (r.net + r.disc), 1), pct(r.promo / r.net)] for i, r in q.iterrows()], 1)
+                pct(eda.discount_rate(r.net, r.disc), 1), pct(r.promo / r.net)] for i, r in q.iterrows()], 1)
 
     # -------------------------------------------------------- brands, products
     with c:
-        g = d.groupby("brand")[["net", "promo", "discount"]].sum().sort_values("net", ascending=False)
+        g = eda.by_brand(d)
         cust = d[d.net > 0].groupby("brand").customer.nunique()
-        yb = d[d.date.dt.year.isin([2016, 2017])].groupby(["brand", d.date.dt.year]).net.sum().unstack()
-        gr = (yb[2017] / yb[2016] - 1) if ui["full_years"] and {2016, 2017} <= set(yb.columns) else pd.Series(dtype=float)
+        gr = eda.brand_growth(d) if ui["full_years"] else pd.Series(dtype=float)
         left, right = st.columns(2)
         with left:
             s = g.net / rev
@@ -156,7 +126,7 @@ def render(d, episodes, cal, ui):
             s = (g.promo / g.net).sort_values(ascending=False)
             plot(bars(s.tolist(), s.index.tolist(), C["uncoded"], [pct(v) for v in s], C, style_fig, t("bdep_t"), 360), "eda_bdep")
         table([t("brand"), t("k_revenue"), t("rev_share"), t("growth_s"), t("k_depth"), t("dep"), t("customers")],
-              [[i, mad(r.net), pct(r.net / rev), pct(gr.get(i, np.nan), sign=True), pct(r.discount / (r.net + r.discount), 1),
+              [[i, mad(r.net), pct(r.net / rev), pct(gr.get(i, np.nan), sign=True), pct(eda.discount_rate(r.net, r.discount), 1),
                 pct(r.promo / r.net), num(cust.get(i, 0))] for i, r in g.iterrows()], 1)
         p = d.groupby("product").net.sum().nlargest(10)
         plot(bars(p.tolist(), p.index.tolist(), C["free"], [mad(v) for v in p], C, style_fig, t("prod_t", x=pct(p.sum() / rev)), 420), "eda_prod")
@@ -164,19 +134,16 @@ def render(d, episodes, cal, ui):
     # ------------------------------------------------------- promotions in use
     with e:
         pr = d[d.mechanic != "none"]
-        pos = d[d.packs > 0]
-        free = pos.free.sum() / (pos.packs.sum() + pos.free.sum()) if len(pos) else np.nan
         kpis([(t("episodes"), num(len(episodes)), ""),
               (t("ep_dur"), t("weeks", x=f"{episodes.episode_span_weeks.mean():.1f}") if len(episodes) else "–", ""),
-              (t("k_depth"), pct(d.discount.sum() / (rev + d.discount.sum()), 1), ""), (t("free_rate"), pct(free, 1), t("free_rate_s"))])
+              (t("k_depth"), pct(eda.discount_rate(rev, d.discount.sum()), 1), ""), (t("free_rate"), pct(eda.free_rate(d), 1), t("free_rate_s"))])
         if pr.empty:
             st.info(t("empty"))
             return
-        mo = d[d.date < "2018-03-01"]
-        mo = mo.groupby(mo.date.dt.to_period("M").dt.to_timestamp())[["net", "promo", "discount"]].sum()
+        mo = eda.monthly_promo(d)
         left, right = st.columns(2)
         for col, y, title, key, color in ((left, mo.promo / mo.net, t("pint_t"), "eda_pint", C["uncoded"]),
-                                          (right, mo.discount / (mo.net + mo.discount), t("drate_t"), "eda_drate", C["accent"])):
+                                          (right, eda.discount_rate(mo.net, mo.discount), t("drate_t"), "eda_drate", C["accent"])):
             fig = go.Figure(go.Scatter(x=mo.index, y=y, mode="lines", line=dict(color=color, width=2),
                                        hovertemplate="%{x|%b %Y}: %{y:.1%}<extra></extra>"))
             style_fig(fig, C, 300, legend=False).update_layout(title_text=title)
@@ -184,12 +151,11 @@ def render(d, episodes, cal, ui):
             with col:
                 plot(fig, key)
         with left:
-            s = pr.groupby("mechanic").discount.sum().sort_values(ascending=False)
+            s = eda.discount_by_mechanic(d)
             plot(bars(s.tolist(), [t(i) for i in s.index], [C[ui["family"][i]] for i in s.index], [pct(v / s.sum()) for v in s], C,
                       style_fig, t("mix_t"), 340), "eda_mix")
         with right:
-            x = pr[(pr.net > 0) & (pr.discount > 0)]
-            depth = x.discount / (x.net + x.discount)
+            depth = eda.line_depth(d)
             h, edges = np.histogram(depth, bins=np.arange(0, .42, .02))
             near = float(depth.between(.08, .10).mean()) if len(depth) else 0
             fig = go.Figure(go.Bar(x=(edges[:-1] + edges[1:]) / 2, y=h, width=.0185, marker=dict(
