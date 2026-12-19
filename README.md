@@ -1,1 +1,60 @@
-# DataQuest_Team_C
+# ArteDrink promotion decisions
+
+A Streamlit decision-support app for one Sales Manager question:
+
+> Which promotions should ArteDrink run, modify or stop across its portfolio to maximise profitable incremental sales?
+
+It gives a Keep / Modify / Stop verdict per brand, channel and mechanic, and a simulator for planning new promotions. Available in English, French and Arabic, with dark and light themes.
+
+## Data is not included
+
+Raw and processed ArteDrink data is confidential and excluded by `.gitignore`, as are the scored tables and model binary in `artifacts/`. Only `artifacts/metrics.json` (model quality, no revenue totals or customer identifiers) is committed. Never force-add these files.
+
+## Run it
+
+1. Place the gold tables in `data/processed_v2/gold/`. The model needs `fact_sales.csv` and `mart_model_features.csv`.
+2. Install, train (about 20 seconds) and start:
+
+```bash
+pip install -r requirements.txt
+python src/model.py
+streamlit run app/streamlit_app.py
+```
+
+On macOS, XGBoost needs OpenMP (`brew install libomp`). Without XGBoost, training falls back to scikit-learn models.
+
+## Structure
+
+```
+src/model.py           data preparation, training, evaluation, verdict and simulation logic
+app/streamlit_app.py   four-tab dashboard
+app/i18n.py            EN / FR / AR strings
+app/theme.py           themes, RTL styles, chart styling
+artifacts/             metrics.json (committed), model and scored tables (ignored)
+.streamlit/config.toml default theme
+```
+
+## Method
+
+- **Unit:** a purchase cycle, i.e. one customer and brand over 4 weeks starting with a purchase. Cycles do not overlap.
+- **Why 4 weeks:** same-week lift is +184% to +340% by mechanic, because promotions attach to large orders and customers stock up. Over 4 weeks it is +33% to +73%.
+- **Baseline model:** gradient boosting trained only on cycles that start without a promotion signal, then calibrated per customer and brand.
+- **Uplift model:** predicts the multiplier over baseline from mechanic, discount level, brand, channel, customer history and calendar.
+- **Comparison rule:** lift is measured only where the customer and brand has at least 8 unpromoted purchase weeks (1,476 of 3,577 promotion cycles).
+- **Net impact:** `margin x (incremental revenue + promo cost) - promo cost`. Free goods are already valued in the recorded discount.
+- **Verdicts:** customer-cluster bootstrap. Keep needs at least 90% probability of profit, Modify is profitable on average but below that, Stop loses money on average.
+- **Validation:** expanding-window cross-validation, then a hold-out from July 2017, with a 4-week gap so outcomes never leak into training.
+
+## Results and limits
+
+| Hold-out check | Result |
+|---|---|
+| Baseline model MAE against a naive run-rate | 374 vs 500 MAD (25% lower) |
+| "Lift" found where there was no promotion | -2.3% (ideal 0%) |
+| Uplift model MAE against assuming average lift | 1,168 vs 1,096 MAD (**not better**) |
+
+- The uplift model won cross-validation but did not beat the constant-lift benchmark on the hold-out. Use the simulator to compare options, not to forecast one customer.
+- The data is observational. Minimum-quantity rules select larger orders, so true lift is probably lower than measured. At half the measured lift, 8 of 16 Keep verdicts remain.
+- There is no unit cost in the data. The 30% gross margin is a placeholder to replace with Finance's figure.
+- 52% of discount value has no promo code and may be contractual. It is reported as its own mechanic.
+- Weeks without a sales row count as zero sales. March 2018 is incomplete and excluded from lift.

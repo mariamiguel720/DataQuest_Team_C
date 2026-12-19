@@ -1,0 +1,134 @@
+{
+  "selected_model": "XGBoost",
+  "horizon_weeks": 4,
+  "test_start": "2017-07-03",
+  "purge_weeks": 4,
+  "cv_fold_starts": [
+    "2016-07-04",
+    "2016-11-07",
+    "2017-03-06"
+  ],
+  "cv": {
+    "Constant lift (benchmark)": {
+      "mae": 1070.4459243998888,
+      "rmse": 2449.6066438500507,
+      "r2": 0.5453916895536821,
+      "uplift_r2": -0.38809733155202236,
+      "direction_accuracy": 0.6921544638935945,
+      "always_positive_accuracy": 0.6921544638935945,
+      "total_uplift_error_pct": 1.8299231316540288
+    },
+    "Mean lift by mechanic (benchmark)": {
+      "mae": 1103.734116019631,
+      "rmse": 2456.782798142642,
+      "r2": 0.5560704178093184,
+      "uplift_r2": -0.4301874924966625,
+      "direction_accuracy": 0.6921544638935945,
+      "always_positive_accuracy": 0.6921544638935945,
+      "total_uplift_error_pct": 6.855851818714335
+    },
+    "HistGradientBoosting": {
+      "mae": 1119.2990121213718,
+      "rmse": 2350.5586755551044,
+      "r2": 0.5264468103418981,
+      "uplift_r2": -0.3258182561269884,
+      "direction_accuracy": 0.6921544638935945,
+      "always_positive_accuracy": 0.6921544638935945,
+      "total_uplift_error_pct": 10.763639027545253
+    },
+    "RandomForest": {
+      "mae": 1098.6602291877518,
+      "rmse": 2410.043180951094,
+      "r2": 0.5403338838122528,
+      "uplift_r2": -0.3483212706374976,
+      "direction_accuracy": 0.6921544638935945,
+      "always_positive_accuracy": 0.6921544638935945,
+      "total_uplift_error_pct": 7.26015432011378
+    },
+    "XGBoost": {
+      "mae": 1049.3646519106212,
+      "rmse": 2205.7298715007632,
+      "r2": 0.5628201870315731,
+      "uplift_r2": -0.12727856128494763,
+      "direction_accuracy": 0.6897390049563962,
+      "always_positive_accuracy": 0.6921544638935945,
+      "total_uplift_error_pct": 6.693799422706712
+    }
+  },
+  "holdout": {
+    "Constant lift (benchmark)": {
+      "mae": 1096.066633197763,
+      "rmse": 2565.6538780264204,
+      "r2": 0.7445711316336459,
+      "uplift_r2": -0.1574343426363285,
+      "direction_accuracy": 0.5980707395498392,
+      "always_positive_accuracy": 0.5980707395498392,
+      "total_uplift_error_pct": 8.93250622869549
+    },
+    "Mean lift by mechanic (benchmark)": {
+      "mae": 1174.1664800258582,
+      "rmse": 2762.1418392848714,
+      "r2": 0.7039495007040093,
+      "uplift_r2": -0.34150465149595366,
+      "direction_accuracy": 0.5980707395498392,
+      "always_positive_accuracy": 0.5980707395498392,
+      "total_uplift_error_pct": 13.070720603012248
+    },
+    "HistGradientBoosting": {
+      "mae": 1169.6203106162864,
+      "rmse": 2556.970114055355,
+      "r2": 0.7462972649498181,
+      "uplift_r2": -0.14961265046470995,
+      "direction_accuracy": 0.5980707395498392,
+      "always_positive_accuracy": 0.5980707395498392,
+      "total_uplift_error_pct": 9.343148759314555
+    },
+    "RandomForest": {
+      "mae": 1162.7570795910437,
+      "rmse": 2507.957413788592,
+      "r2": 0.755930135199615,
+      "uplift_r2": -0.10596286680249856,
+      "direction_accuracy": 0.5980707395498392,
+      "always_positive_accuracy": 0.5980707395498392,
+      "total_uplift_error_pct": 10.354095494102324
+    },
+    "XGBoost": {
+      "mae": 1168.323560844065,
+      "rmse": 2552.129061669201,
+      "r2": 0.7472570145956634,
+      "uplift_r2": -0.14526370115628162,
+      "direction_accuracy": 0.5980707395498392,
+      "always_positive_accuracy": 0.5980707395498392,
+      "total_uplift_error_pct": 6.960012769998988
+    }
+  },
+  "baseline_model_holdout": {
+    "mae": 373.6477729809298,
+    "rmse": 743.8383549693425,
+    "r2": 0.3299033470394157,
+    "naive_mae": 499.63709559772053,
+    "placebo_lift_pct": -2.2667919636567557,
+    "n": 630
+  },
+  "sizes": {
+    "n_train": 2261,
+    "n_test": 311,
+    "cycles": 6853,
+    "promo_cycles": 3577,
+    "supported_promo_cycles": 1476
+  },
+  "min_controls": 8,
+  "insample_placebo_lift_pct": 0.749466070955429,
+  "feature_importance": {
+    "log_baseline": 0.48048287022051134,
+    "promo_share_12w": 0.16147945868945737,
+    "observed_weeks_last_12": 0.11481109294953223,
+    "depth": 0.10437720009995041,
+    "month": 0.05906630682507247,
+    "brand": 0.054879388317902095,
+    "mechanic": 0.015606695067174435,
+    "event_days": 0.005087305553705953,
+    "channel": 0.0037723252234833195,
+    "ramadan_days": 0.0004373570532104256
+  }
+}

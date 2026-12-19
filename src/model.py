@@ -1,0 +1,422 @@
+"""Promotion uplift model for ArteDrink.
+
+Unit of analysis: a *purchase cycle* = customer x brand, anchored on a week with a
+purchase, with the outcome measured over that week and the 3 following ones. The
+4-week window nets out stock-up (pull-forward), which makes same-week lift look huge.
+
+Stage 1  counterfactual   mu0(x): expected cycle revenue, trained on cycles whose
+                          anchor week has no promotion signal, then calibrated per
+                          customer-brand (shrunken). Lift is only measured on common
+                          support: customer-brands with >= MIN_CONTROLS such weeks.
+Stage 2  uplift           r(x, promo): actual / mu0 multiplier, trained on promoted
+                          cycles only, weighted by mu0.
+
+Run:  python src/model.py      (reads gold only, writes artifacts/)
+"""
+from __future__ import annotations
+
+import json
+import pickle
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import HistGradientBoostingRegressor, RandomForestRegressor
+from sklearn.inspection import permutation_importance
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+
+try:
+    from xgboost import XGBRegressor
+except Exception:  # package or its OpenMP runtime missing
+    XGBRegressor = None
+
+ROOT = Path(__file__).resolve().parents[1]
+GOLD = ROOT / "data" / "processed_v2" / "gold"
+ART = ROOT / "artifacts"
+
+KEY = ["week_start", "customer_id", "brand"]
+HORIZON = 4                                   # weeks in a purchase cycle
+LAST_WEEK = pd.Timestamp("2018-02-19")        # last week not touching incomplete March 2018
+TEST_START = pd.Timestamp("2017-07-03")
+CV_STARTS = ["2016-07-04", "2016-11-07", "2017-03-06"]
+WINSOR = 0.995
+SEED = 42
+MIN_CONTROLS = 8                              # non-promo anchor weeks needed to measure lift
+SHRINK = 5                                    # pseudo-observations in the customer-brand factor
+MECHANICS = ["pct_article", "pct_basket", "free_article", "free_basket", "uncoded"]
+
+HISTORY = [
+    "month", "iso_week", "ramadan_days", "eid_days", "event_days",
+    "weeks_since_first_observed", "weeks_since_last_observed_sale",
+    "lag_1", "lag_2", "lag_4", "rolling_mean_4", "rolling_mean_8", "rolling_mean_12",
+    "observed_weeks_last_4", "observed_weeks_last_12",
+    "hist_mean_order", "hist_orders", "promo_share_12w",
+]
+CATS = ["brand", "channel", "customer"]
+BASE_FEATURES = HISTORY + CATS
+UPLIFT_FEATURES = ["mechanic", "depth", "brand", "channel", "log_baseline", "month",
+                   "ramadan_days", "event_days", "promo_share_12w", "observed_weeks_last_12"]
+
+
+# --------------------------------------------------------------------- data
+def load_sales() -> pd.DataFrame:
+    s = pd.read_csv(GOLD / "fact_sales.csv", low_memory=False, parse_dates=["week_start"])
+    benefit = s.discount_mad.gt(0) | s.free_quantity_source.gt(0)
+    s["mechanic"] = np.select(
+        [s.b_promotype.eq("% DISCOUNT"), s.c_promotype.eq("REMISE"),
+         s.b_promotype.eq("FREEGOODS"), s.c_promotype.eq("FREEGOODS"), benefit],
+        MECHANICS, "none")
+    return s
+
+
+def build_cycles(s: pd.DataFrame) -> pd.DataFrame:
+    """One row per observed customer-brand-week, with its forward 4-week outcome."""
+    wk = s.groupby(KEY).agg(net1=("net_revenue_mad", "sum"), disc1=("discount_mad", "sum"),
+                            channel=("channel", "first")).reset_index()
+    promo = s[s.mechanic != "none"].assign(
+        gross=lambda d: d.net_revenue_mad.clip(lower=0) + d.discount_mad)
+    promo = promo.groupby(KEY + ["mechanic"]).agg(
+        pdisc=("discount_mad", "sum"), pgross=("gross", "sum")).reset_index()
+    # A week can mix mechanics: label it by the one carrying most discount value.
+    promo = promo.sort_values("pdisc").drop_duplicates(KEY, keep="last")
+    promo["depth"] = (promo.pdisc / promo.pgross.where(promo.pgross > 0)).clip(0, .5)
+    wk = wk.merge(promo[KEY + ["mechanic", "depth"]], how="left", on=KEY)
+    wk["mechanic"] = wk.mechanic.fillna("none")
+    wk["depth"] = wk.depth.fillna(0.0)
+
+    feats = pd.read_csv(GOLD / "mart_model_features.csv", parse_dates=["week_start"],
+                        low_memory=False)
+    panel = feats[KEY].merge(wk[KEY + ["net1", "disc1"]], how="left", on=KEY)
+    panel = panel.fillna({"net1": 0.0, "disc1": 0.0}).sort_values(["customer_id", "brand", "week_start"])
+    g = panel.groupby(["customer_id", "brand"])
+    for src, dst in [("net1", "net4"), ("disc1", "disc4")]:
+        panel[dst] = sum(g[src].shift(-i) for i in range(HORIZON))
+    df = wk.merge(feats[KEY + [c for c in HISTORY if c in feats] + ["period_within_bounds"]], on=KEY)
+    df = df.merge(panel[KEY + ["net4", "disc4"]], on=KEY)
+
+    df = df.sort_values(["customer_id", "brand", "week_start"]).reset_index(drop=True)
+    grp = df.groupby(["customer_id", "brand"])
+    # Strictly past information only (shifted before any expanding/rolling statistic).
+    df["hist_mean_order"] = grp.net1.transform(lambda x: x.clip(lower=0).shift().expanding().mean())
+    df["hist_orders"] = grp.cumcount()
+    share = np.full(len(df), np.nan)
+    weeks, promoted = df.week_start.values, (df.mechanic != "none").values
+    for idx in grp.indices.values():
+        for k, i in enumerate(idx):
+            past = idx[:k][weeks[idx[:k]] >= weeks[i] - np.timedelta64(12 * 7, "D")]
+            if len(past):
+                share[i] = promoted[past].mean()
+    df["promo_share_12w"] = share
+
+    last_anchor = LAST_WEEK - pd.Timedelta(weeks=HORIZON - 1)
+    df = df[df.period_within_bounds & (df.week_start <= last_anchor) & df.net4.notna()].copy()
+    df["net1"], df["net4"] = df.net1.clip(lower=0), df.net4.clip(lower=0)
+    df["later_disc"] = (df.disc4 - df.disc1).clip(lower=0)
+
+    # Non-overlapping cycles: next anchor is the first purchase after the window closes.
+    df["is_cycle"] = False
+    for idx in df.groupby(["customer_id", "brand"]).groups.values():
+        free_from = pd.Timestamp.min
+        for i in idx:
+            if df.at[i, "week_start"] >= free_from:
+                df.at[i, "is_cycle"] = True
+                free_from = df.at[i, "week_start"] + pd.Timedelta(weeks=HORIZON)
+    df["customer"] = df.customer_id.astype("category").cat.codes
+    return df.sort_values("week_start").reset_index(drop=True)
+
+
+def encode(df: pd.DataFrame, cols: list[str], levels: dict) -> pd.DataFrame:
+    x = df[cols].copy()
+    for c in ("brand", "channel", "mechanic"):
+        if c in x:
+            x[c] = x[c].map({v: i for i, v in enumerate(levels[c])}).astype(float)
+    return x.astype(float)
+
+
+# ------------------------------------------------------------------- models
+class Baseline:
+    """Counterfactual model. Poisson loss targets the mean (no log-retransform bias)."""
+
+    def __init__(self, df, levels, target="net4"):
+        # Same cap for promoted and control outcomes, otherwise lift is biased upward.
+        self.levels = levels
+        tr = df[df.mechanic == "none"]
+        y = tr[target].clip(upper=df[target].quantile(WINSOR))
+        self.gbm = HistGradientBoostingRegressor(
+            loss="poisson", max_iter=200, learning_rate=.05, max_leaf_nodes=12,
+            min_samples_leaf=30, l2_regularization=5, random_state=SEED,
+            categorical_features=[BASE_FEATURES.index(c) for c in CATS],
+        ).fit(encode(tr, BASE_FEATURES, levels), y)
+        d = tr[["customer", "brand"]].assign(y=y, b=self.gbm.predict(encode(tr, BASE_FEATURES, levels)))
+        g = d.groupby(["customer", "brand"]).agg(y=("y", "sum"), b=("b", "sum"), controls=("y", "size"))
+        k = SHRINK * d.b.mean()
+        g["factor"] = (g.y + k) / (g.b + k)
+        self.calib = g[["factor", "controls"]].reset_index()
+
+    def predict(self, df):
+        c = df[["customer", "brand"]].merge(self.calib, how="left", on=["customer", "brand"])
+        pred = self.gbm.predict(encode(df, BASE_FEATURES, self.levels)) * c.factor.fillna(1).to_numpy()
+        return pred, c.controls.fillna(0).to_numpy()
+
+
+def add_baseline(df, mu0):
+    df = df.copy()
+    pred, df["controls"] = mu0.predict(df)
+    df["baseline"] = np.maximum(pred, 20.0)
+    df["log_baseline"] = np.log(df.baseline)
+    df["supported"] = df.controls >= MIN_CONTROLS
+    return df
+
+
+class GroupRatio:
+    """Benchmark: historical lift multiplier, overall or per mechanic."""
+    def __init__(self, by=None):
+        self.by = by
+
+    def fit(self, x, y, sample_weight):
+        w = sample_weight
+        self.all_ = np.average(y, weights=w)
+        if self.by:
+            d = pd.DataFrame({"k": x[self.by].values, "yw": np.asarray(y) * w, "w": np.asarray(w)})
+            t = d.groupby("k")[["yw", "w"]].sum()
+            self.map_ = (t.yw / t.w).to_dict()
+        return self
+
+    def predict(self, x):
+        if not self.by:
+            return np.full(len(x), self.all_)
+        return x[self.by].map(self.map_).fillna(self.all_).to_numpy()
+
+
+class FilledForest(RandomForestRegressor):
+    def fit(self, x, y, sample_weight=None):
+        return super().fit(x.fillna(-1), y, sample_weight=sample_weight)
+
+    def predict(self, x):
+        return super().predict(x.fillna(-1))
+
+
+def candidates() -> dict:
+    c = {
+        "Constant lift (benchmark)": lambda: GroupRatio(),
+        "Mean lift by mechanic (benchmark)": lambda: GroupRatio("mechanic"),
+        "HistGradientBoosting": lambda: HistGradientBoostingRegressor(
+            loss="poisson", max_iter=120, learning_rate=.04, max_leaf_nodes=6,
+            min_samples_leaf=60, l2_regularization=20, random_state=SEED,
+            categorical_features=[UPLIFT_FEATURES.index(k) for k in ("mechanic", "brand", "channel")]),
+        "RandomForest": lambda: FilledForest(
+            n_estimators=200, min_samples_leaf=40, max_features=.5, n_jobs=1, random_state=SEED),
+    }
+    if XGBRegressor is not None:
+        c["XGBoost"] = lambda: XGBRegressor(
+            objective="count:poisson", n_estimators=150, learning_rate=.04, max_depth=3,
+            min_child_weight=20, subsample=.8, colsample_bytree=.8, reg_lambda=20,
+            n_jobs=1, random_state=SEED)
+    return c
+
+
+def uplift_xy(df, levels, cap):
+    ratio = (df.net4.clip(upper=cap) / df.baseline)
+    return encode(df, UPLIFT_FEATURES, levels), ratio, df.baseline.to_numpy()
+
+
+def fit_uplift(make, df, levels, cap):
+    x, r, w = uplift_xy(df, levels, cap)
+    # Weights rescaled to mean 1 so that regularisation is comparable across libraries.
+    return make().fit(x, r, sample_weight=w / w.mean())
+
+
+def evaluate(df, levels, start, end, names):
+    """Train strictly before `start` with a 4-week purge; test on [start, end)."""
+    purge = pd.Timestamp(start) - pd.Timedelta(weeks=HORIZON)
+    train, test = df[df.week_start < purge], df[(df.week_start >= start) & (df.week_start < end) & df.is_cycle]
+    mu0 = Baseline(train, levels)
+    train, test = add_baseline(train, mu0), add_baseline(test, mu0)
+    ptr = train[(train.mechanic != "none") & train.supported]
+    pte = test[(test.mechanic != "none") & test.supported]
+    cap = train.net4.quantile(WINSOR)
+    y = pte.net4.clip(upper=cap)
+    true_up = y - pte.baseline
+    out = {}
+    for n in names:
+        m = fit_uplift(candidates()[n], ptr, levels, cap)
+        pred = m.predict(encode(pte, UPLIFT_FEATURES, levels)) * pte.baseline
+        up = pred - pte.baseline
+        out[n] = dict(
+            mae=mean_absolute_error(y, pred), rmse=mean_squared_error(y, pred) ** .5,
+            r2=r2_score(y, pred), uplift_r2=r2_score(true_up, up), direction_accuracy=float(((up > 0) == (true_up > 0)).mean()),
+            always_positive_accuracy=float((true_up > 0).mean()),
+            total_uplift_error_pct=float((pred.sum() - y.sum()) / y.sum() * 100))
+    ctl = test[test.mechanic == "none"]
+    yc = ctl.net4.clip(upper=cap)
+    naive = (ctl.rolling_mean_12.fillna(ctl.hist_mean_order).fillna(train.net1.mean())
+             * ctl.observed_weeks_last_12.fillna(0).clip(lower=1) / 12 * HORIZON)
+    base = dict(
+        mae=mean_absolute_error(yc, ctl.baseline), rmse=mean_squared_error(yc, ctl.baseline) ** .5,
+        r2=r2_score(yc, ctl.baseline), naive_mae=mean_absolute_error(yc, naive),
+        placebo_lift_pct=float((yc.sum() / ctl.baseline.sum() - 1) * 100), n=int(len(ctl)))
+    return out, base, dict(n_train=int(len(ptr)), n_test=int(len(pte)))
+
+
+# ------------------------------------------------- decisions (used by the app)
+def economics(uplift, cost, margin, credit=1.0):
+    """Net impact = margin x incremental list-value shipped - promo cost.
+
+    Net revenue already excludes the benefit, so goods shipped are worth uplift + cost
+    at list price. This holds for % discounts and for free goods alike.
+    """
+    return margin * (credit * uplift + cost) - cost
+
+
+def segment_table(cyc, by, margin, credit=1.0, min_cycles=20, min_customers=5, draws=1000):
+    """Lift, cost, net impact and verdict per segment, with a customer-cluster bootstrap."""
+    d = cyc[(cyc.mechanic != "none") & cyc.supported]
+    rows = []
+    for key, g in d.groupby(by, observed=True):
+        key = key if isinstance(key, tuple) else (key,)
+        c = g.groupby("customer")[["uplift", "baseline", "cost"]].sum().to_numpy()
+        rng = np.random.default_rng(SEED)
+        weights = rng.multinomial(len(c), np.full(len(c), 1 / len(c)), size=draws)
+        b = weights @ c
+        lift_b = credit * b[:, 0] / np.maximum(b[:, 1], 1e-9)
+        net_b = economics(b[:, 0], b[:, 2], margin, credit)
+        u, base, cost = c.sum(axis=0)
+        net = economics(u, cost, margin, credit)
+        p = float((net_b > 0).mean())
+        goods = credit * u + cost
+        if len(g) < min_cycles or len(c) < min_customers:
+            verdict = "insufficient"
+        elif net <= 0:
+            verdict = "stop"
+        else:
+            verdict = "keep" if p >= .9 else "modify"
+        rows.append({**dict(zip(by, key)), "cycles": len(g), "customers": len(c), "baseline": base,
+                     "uplift": credit * u, "cost": cost, "net": net, "lift": credit * u / base,
+                     "lift_lo": np.quantile(lift_b, .1), "lift_hi": np.quantile(lift_b, .9),
+                     "cost_rate": cost / base, "roi": net / cost if cost > 0 else np.nan,
+                     "p_profit": p, "breakeven_margin": cost / goods if goods > 0 else np.nan,
+                     "verdict": verdict})
+    cols = list(by) + ["cycles", "customers", "baseline", "uplift", "cost", "net", "lift", "lift_lo",
+                       "lift_hi", "cost_rate", "roi", "p_profit", "breakeven_margin", "verdict"]
+    return pd.DataFrame(rows, columns=cols)
+
+
+def simulate(bundle, cyc, brand, channel, mechanic, depth, cycles, participation, margin, credit=1.0):
+    """Score the promo on last year's real customer contexts for a brand x channel."""
+    ctx = cyc[(cyc.brand == brand) & (cyc.channel == channel) & cyc.supported]
+    ctx = ctx[ctx.week_start > cyc.week_start.max() - pd.Timedelta(weeks=52)]
+    if len(ctx) < 10:
+        return None
+    ref = cyc[(cyc.mechanic == mechanic) & cyc.supported]
+    list_cost = (ref.depth / (1 - ref.depth) * ref.actual).sum()
+    coverage = float(np.clip(ref.cost.sum() / max(list_cost, 1e-9), 0, 1.5))
+    base = ctx.baseline.sum() / (52 / HORIZON) * participation
+    lifts = []
+    for k in range(cycles):
+        x = ctx.assign(mechanic=mechanic, depth=depth)
+        if k:  # repeated promotion: recent promo exposure builds up over 12 weeks
+            x["promo_share_12w"] = np.maximum(x.promo_share_12w.fillna(0), min(1, k * HORIZON / 12))
+        r = bundle["model"].predict(encode(x, bundle["features"], bundle["levels"]))
+        lifts.append(float(np.average(r, weights=ctx.baseline)) - 1)
+    lift = np.array(lifts)
+    uplift = base * lift
+    cost = depth / (1 - depth) * (base + uplift) * coverage
+    net = economics(uplift, cost, margin, credit)
+    return dict(lift=credit * float(lift.mean()), lifts=credit * lift, baseline=base * cycles,
+                uplift=credit * float(uplift.sum()), cost=float(cost.sum()), net=float(net.sum()),
+                roi=float(net.sum() / cost.sum()) if cost.sum() > 0 else np.nan, contexts=len(ctx),
+                # Lift at which net impact is zero for this cost.
+                breakeven_lift=float(cost.sum() * (1 - margin) / margin / (base * cycles)),
+                similar=int(((ref.brand == brand) & (ref.channel == channel)
+                             & ((ref.depth - depth).abs() <= .015)).sum()))
+
+
+# --------------------------------------------------------------------- main
+def main():
+    ART.mkdir(exist_ok=True)
+    s = load_sales()
+    df = build_cycles(s)
+    levels = {"brand": sorted(df.brand.unique()), "channel": sorted(df.channel.unique()),
+              "mechanic": MECHANICS}
+    names = list(candidates())
+
+    # 1. Model selection by expanding-window CV, all before the final hold-out.
+    folds, bounds = [], [pd.Timestamp(x) for x in CV_STARTS] + [TEST_START]
+    for a, b in zip(bounds[:-1], bounds[1:]):
+        # Outcomes of fold-test anchors must also close before the hold-out starts.
+        end = min(b, TEST_START - pd.Timedelta(weeks=HORIZON))
+        folds.append(evaluate(df, levels, a, end, names)[0])
+    cv = {n: {k: float(np.mean([f[n][k] for f in folds])) for k in folds[0][n]} for n in names}
+    ml_names = [n for n in names if "benchmark" not in n]
+    best = min(ml_names, key=lambda n: cv[n]["mae"])
+
+    # 2. One-shot hold-out.
+    hold, base, sizes = evaluate(df, levels, TEST_START, pd.Timestamp.max, names)
+
+    # 3. Refit on everything for measurement and simulation.
+    cap = float(df.net4.quantile(WINSOR))
+    full = add_baseline(df, Baseline(df, levels))
+    full["baseline_same_week"] = np.maximum(Baseline(df, levels, "net1").predict(df)[0], 10.0)
+    full["exp_later_disc"] = Baseline(df, levels, "later_disc").predict(df)[0]
+    promo = full[(full.mechanic != "none") & full.supported]
+    model = fit_uplift(candidates()[best], promo, levels, cap)
+
+    x, r, w = uplift_xy(promo, levels, cap)
+    imp = permutation_importance(model, x, r, sample_weight=w, n_repeats=10, random_state=SEED,
+                                 scoring="neg_mean_absolute_error")
+    total = np.clip(imp.importances_mean, 0, None)
+    importance = {f: float(v) for f, v in sorted(
+        zip(UPLIFT_FEATURES, total / max(total.sum(), 1e-12)), key=lambda t: -t[1])}
+
+    # 4. Scored, non-overlapping cycles (additive). Identifiers replaced by a cluster code.
+    cyc = full[full.is_cycle].copy()
+    cyc["actual"] = cyc.net4.clip(upper=cap)
+    cyc["uplift"] = cyc.actual - cyc.baseline
+    cyc["cost"] = np.where(cyc.mechanic == "none", 0.0,
+                           (cyc.disc1 + cyc.later_disc - cyc.exp_later_disc).clip(lower=0))
+    cyc["same_week_actual"] = cyc.net1.clip(upper=df.net1.quantile(WINSOR))
+    is_p = cyc.mechanic != "none"
+    cyc["pred_lift"] = np.nan
+    cyc.loc[is_p, "pred_lift"] = model.predict(encode(cyc[is_p], UPLIFT_FEATURES, levels)) - 1
+    keep = ["week_start", "customer", "brand", "channel", "mechanic", "depth", "actual", "baseline",
+            "uplift", "cost", "pred_lift", "same_week_actual", "baseline_same_week", "log_baseline",
+            "month", "ramadan_days", "event_days", "promo_share_12w", "observed_weeks_last_12", "supported"]
+    cyc[keep].to_pickle(ART / "cycles.pkl")
+
+    weekly = s.assign(promo_net=s.net_revenue_mad.where(s.mechanic != "none", 0.0))
+    weekly = weekly.groupby(["week_start", "brand", "channel", "mechanic"]).agg(
+        net=("net_revenue_mad", "sum"), discount=("discount_mad", "sum"),
+        rows=("net_revenue_mad", "size")).reset_index()
+    weekly.to_pickle(ART / "weekly.pkl")
+    with open(ART / "model.pkl", "wb") as f:
+        pickle.dump({"model": model, "levels": levels, "features": UPLIFT_FEATURES, "name": best}, f)
+
+    # Committed JSON holds model quality only: no revenue totals, no identifiers.
+    metrics = {
+        "selected_model": best, "horizon_weeks": HORIZON, "test_start": str(TEST_START.date()),
+        "purge_weeks": HORIZON, "cv_fold_starts": CV_STARTS, "cv": cv, "holdout": hold,
+        "baseline_model_holdout": base, "sizes": {**sizes, "cycles": int(len(cyc)),
+                                                  "promo_cycles": int(is_p.sum()),
+                                                  "supported_promo_cycles": int((is_p & cyc.supported).sum())},
+        "min_controls": MIN_CONTROLS,
+        "insample_placebo_lift_pct": float((cyc[~is_p].actual.sum() / cyc[~is_p].baseline.sum() - 1) * 100),
+        "feature_importance": importance,
+    }
+    (ART / "metrics.json").write_text(json.dumps(metrics, indent=2))
+
+    print(json.dumps(metrics, indent=1))
+    p = cyc[is_p & cyc.supported]
+    t = p.groupby("mechanic").agg(n=("uplift", "size"), act=("actual", "sum"), base=("baseline", "sum"),
+                                  up=("uplift", "sum"), cost=("cost", "sum"), d1=("depth", "median"),
+                                  sa=("same_week_actual", "sum"), sb=("baseline_same_week", "sum"))
+    t["lift"], t["same_wk"] = t.up / t.base, t.sa / t.sb - 1
+    t["breakeven_margin"] = t.cost / (t.up + t.cost)
+    print(t.round(3).to_string())
+
+
+if __name__ == "__main__":
+    # Pickle classes under an importable module path, not __main__.
+    import sys
+    sys.path.insert(0, str(ROOT))
+    from src.model import main as run
+    run()
