@@ -17,8 +17,8 @@ for p in (str(ROOT), str(ROOT / "app")):
 
 import explore  # noqa: E402
 from i18n import LANGS, translator  # noqa: E402
-from src.model import (ART, LAST_WEEK, MECHANICS, cannibalization, economics, repurchase_rate,  # noqa: E402
-                       segment_table, simulate, test1_baseline_table)
+from src.model import (ART, LAST_WEEK, MECHANICS, cannibalization, economics, occasion_mask,  # noqa: E402
+                       repurchase_rate, segment_table, simulate, test1_baseline_table)
 from theme import FAMILY, THEMES, css, style_fig  # noqa: E402
 
 st.set_page_config(page_title="ArteDrink", page_icon="🥤", layout="wide")
@@ -40,12 +40,13 @@ def segments(_cyc, sig, by, margin, credit, **kw):
 
 
 @st.cache_data(show_spinner=False)
-def sim_depth_curve(_bundle, _cycles, brand, channel, mechanic, cycles_n, participation, margin, credit):
+def sim_curves(_bundle, _cycles, brand, channel, mechanic, depth, cycles_n, participation, margin, credit, month, occasion):
+    """Net impact by discount level for the chosen launch, and by launch month for the chosen discount."""
+    def net(d, m, o):
+        return simulate(_bundle, _cycles, brand, channel, mechanic, float(d), cycles=cycles_n, participation=participation,
+                        margin=margin, credit=credit, month=m, occasion=o)["net"]
     grid = np.arange(.05, .2501, .01)
-    nets = [simulate(_bundle, _cycles, brand, channel, mechanic, float(d),
-                     cycles=cycles_n, participation=participation, margin=margin, credit=credit)["net"]
-            for d in grid]
-    return grid, nets
+    return grid, [net(d, month, occasion) for d in grid], [net(depth, m, "normal") for m in range(1, 13)]
 
 
 def sticky(widget, label, *args, key, default, **kw):
@@ -74,12 +75,14 @@ cycles, weekly, bundle, metrics, (eda, episodes, calendar) = load()
 # Exclude weeks touching incomplete March 2018 from KPI totals to stay consistent with limit c_6.
 weekly = weekly[weekly.week_start <= LAST_WEEK].copy()
 BRANDS, CHANNELS = bundle["levels"]["brand"], bundle["levels"]["channel"]
-ch_name = lambda c: t(c.lower())  # noqa: E731
+ch_name = lambda c: t("both" if c == "ALL" else c.lower())  # noqa: E731
 
 with st.sidebar:
     st.subheader(t("filters"))
     f_brand = sticky(st.multiselect, t("brand"), BRANDS, placeholder=t("all"), key="f_brand", default=[])
     f_channel = sticky(st.multiselect, t("channel"), CHANNELS, placeholder=t("all"), format_func=ch_name, key="f_channel", default=[])
+    together = sticky(st.segmented_control, t("view"), ["view_sep", "view_all"], default="view_sep", key="view",
+                      format_func=t, help=t("view_help")) == "view_all"
     f_mech = sticky(st.multiselect, t("mechanic"), MECHANICS, placeholder=t("all"), format_func=t, key="f_mech", default=[])
     lo, hi = weekly.week_start.min().date(), eda.date.max().date()
     f_dates = sticky(st.date_input, t("dates"), min_value=lo, max_value=hi, key="f_dates", default=(lo, hi))
@@ -103,6 +106,8 @@ def scope(df, mech, when="week_start"):
 
 cyc, wk = scope(cycles, True), scope(weekly, False)
 SIG = (tuple(f_brand), tuple(f_channel), tuple(f_mech), str(d0), str(d1))
+# "Together" merges both channels into one segment per brand and mechanic.
+seg_cyc = cyc.assign(channel="ALL") if together else cyc
 
 
 # --------------------------------------------------------------- formatting
@@ -167,7 +172,7 @@ def seg_name(r):
     return f"{r.brand} · {ch_name(r.channel)} · {t(r.mechanic)}"
 
 
-seg = segments(cyc, SIG, ("brand", "channel", "mechanic"), margin, credit)
+seg = segments(seg_cyc, SIG + (together,), ("brand", "channel", "mechanic"), margin, credit)
 tot = segments(cyc.assign(all="all"), SIG, ("all",), margin, credit)
 T = tot.iloc[0] if len(tot) else None
 promo_wk = wk[wk.mechanic.isin(f_mech or MECHANICS)]
@@ -243,10 +248,17 @@ with tab1:
             card("stop", t("stop"), "", t("a_none_stop"))
         st.markdown(f'<div class="ad-acts">{"".join(cards)}</div>', unsafe_allow_html=True)
         if len(good):
-            half = segments(cyc, SIG, ("brand", "channel", "mechanic"), margin, credit / 2)
+            half = segments(seg_cyc, SIG + (together,), ("brand", "channel", "mechanic"), margin, credit / 2)
             note(t("robust", k=int((half.verdict == "keep").sum()), n=len(good)))
 
-        st.subheader(t("verdicts"))
+        if together:
+            # Merging channels can hide a loss in one of them, so name those segments.
+            sep = segments(cyc, SIG + (False,), ("brand", "channel", "mechanic"), margin, credit)
+            merged = seg.set_index(["brand", "mechanic"]).verdict
+            lost = [r for r in sep[sep.verdict == "stop"].itertuples() if merged.get((r.brand, r.mechanic)) != "stop"]
+            if lost:
+                note("⚠ " + t("hidden_stop", x="; ".join(f"{r.brand} · {ch_name(r.channel)} · {t(r.mechanic)}" for r in lost)))
+        st.subheader(t("verdicts_all" if together else "verdicts"))
         st.caption(t("rule"))
         order = {"keep": 0, "modify": 1, "stop": 2, "insufficient": 3}
         view = seg.assign(o=seg.verdict.map(order)).sort_values(["o", "net"], ascending=[True, False])
@@ -335,6 +347,8 @@ with tab3:
 
         for col, dim, fmt in zip(st.columns(3), ("brand", "channel", "mechanic"), (str, ch_name, t)):
             g = segments(cyc, SIG, (dim,), margin, credit)
+            if dim == "channel" and len(g) > 1:
+                g = pd.concat([g, tot.assign(channel="ALL")], ignore_index=True)
             g = g[g.cycles >= 10].sort_values("lift")
             fig = go.Figure(go.Bar(
                 x=g.lift, y=[fmt(v) for v in g[dim]], orientation="h",
@@ -356,15 +370,21 @@ with tab4:
     with left:
         st.subheader(t("sim_t"))
         s_brand = sticky(st.selectbox, t("brand"), BRANDS, key="s_brand", default="SLV" if "SLV" in BRANDS else BRANDS[0])
-        s_ch = sticky(st.selectbox, t("channel"), CHANNELS, format_func=ch_name, key="s_ch", default=CHANNELS[-1])
+        s_ch = sticky(st.selectbox, t("channel"), [*CHANNELS, "ALL"], format_func=ch_name, key="s_ch", default=CHANNELS[-1])
         s_mech = sticky(st.selectbox, t("mechanic"), MECHANICS[:4], format_func=t, key="s_mech", default=MECHANICS[0])
         s_depth = sticky(st.slider, t("depth"), 5, 25, key="s_depth", default=9) / 100
         if s_mech.startswith("free"):
             st.caption(t("free_eq", n=round((1 - s_depth) / s_depth)))
+        months = t("months").split()
+        s_month = sticky(st.selectbox, t("s_month"), list(range(13)), key="s_month", default=0,
+                         format_func=lambda m: months[m - 1] if m else t("year_avg"))
+        s_occ = sticky(st.selectbox, t("occasion"), ["normal", "ramadan", "eid"], format_func=t, key="s_occ", default="normal")
+        if s_occ != "normal":
+            st.caption(t("occ_note"))
         s_weeks = sticky(st.slider, t("duration"), 4, 24, step=4, key="s_weeks", default=4)
         s_part = sticky(st.slider, t("participation"), 10, 100, step=10, key="s_part", default=100) / 100
     args = dict(cycles=s_weeks // metrics["horizon_weeks"], participation=s_part, margin=margin, credit=credit)
-    sim = simulate(bundle, cycles, s_brand, s_ch, s_mech, s_depth, **args)
+    sim = simulate(bundle, cycles, s_brand, s_ch, s_mech, s_depth, **args, month=s_month or None, occasion=s_occ)
     with right:
         if sim is None:
             note(t("sim_none"))
@@ -376,15 +396,21 @@ with tab4:
                 f'<div class="v">{ltr(mad(sim["net"], True))}</div><div class="s">{escape(t("k_profit_s", roi=pct(sim["roi"], sign=True), m=pct(margin)))}</div></div>',
                 unsafe_allow_html=True)
             kpis([(t("r_lift"), pct(sim["lift"], sign=True), t("r_be", x=pct(sim["breakeven_lift"], sign=True))),
-                  (t("uplift"), mad(sim["uplift"], True), t("r_base", x=mad(sim["baseline"]))), (t("cost"), mad(sim["cost"]), "")])
+                  (t("uplift"), mad(sim["uplift"], True), t("r_base", x=mad(sim["baseline"]))
+                   + (" · " + t("r_season", x=pct(sim["season"], sign=True)) if s_month or s_occ != "normal" else "")),
+                  (t("cost"), mad(sim["cost"]), "")])
+            occ_cyc = cycles[occasion_mask(cycles, s_occ)]
+            if s_occ != "normal" and s_month and s_month not in set(occ_cyc.month):
+                note("⚠ " + t("occ_out", o=t(s_occ), m=months[s_month - 1]))
             if sim["similar"] < 20:
                 note("⚠ " + t("sim_thin", n=sim["similar"]))
-            hist = segments(cycles, "full", ("brand", "channel", "mechanic"), margin, credit)
+            hist = segments(cycles.assign(channel="ALL") if s_ch == "ALL" else cycles, ("full", s_ch == "ALL"), ("brand", "channel", "mechanic"), margin, credit)
             h = hist[(hist.brand == s_brand) & (hist.channel == s_ch) & (hist.mechanic == s_mech)]
             if len(h) and h.iloc[0].cycles >= 10:
                 r = h.iloc[0]
                 st.caption(t("sim_hist", lift=pct(r.lift, sign=True), lo=pct(r.lift_lo, sign=True), hi=pct(r.lift_hi, sign=True), n=r.cycles))
-            grid, nets = sim_depth_curve(bundle, cycles, s_brand, s_ch, s_mech, args["cycles"], args["participation"], args["margin"], args["credit"])
+            grid, nets, by_month = sim_curves(bundle, cycles, s_brand, s_ch, s_mech, s_depth, args["cycles"], args["participation"],
+                                              args["margin"], args["credit"], s_month or None, s_occ)
             fig = go.Figure(go.Scatter(x=grid, y=nets, mode="lines", line=dict(color=C["free"], width=2), showlegend=False,
                                        hovertemplate="%{x:.0%}: %{y:,.0f} MAD<extra></extra>"))
             fig.add_scatter(x=[s_depth], y=[sim["net"]], mode="markers+text", text=[t("your_choice")], textposition="top center",
@@ -394,7 +420,25 @@ with tab4:
             style_fig(fig, C, 320, legend=False).update_layout(title_text=t("curve_t"))
             fig.update_xaxes(title=t("depth"), tickformat=".0%")
             fig.update_yaxes(title="MAD", zeroline=True, zerolinewidth=2)
-            plot(fig, "curve")
+            c1, c2 = st.columns(2)
+            with c1:
+                plot(fig, "curve")
+            fig = go.Figure(go.Bar(x=months, y=by_month, width=.65, hovertemplate="%{x}: %{y:,.0f} MAD<extra></extra>", marker=dict(
+                cornerradius=4, color=[C["accent"] if m == s_month else C["neutral"] for m in range(1, 13)])))
+            style_fig(fig, C, 320, legend=False).update_layout(title_text=t("month_t"))
+            fig.update_yaxes(title="MAD", zeroline=True, zerolinewidth=2)
+            with c2:
+                plot(fig, "bymonth")
+            rows = []
+            for o in ("normal", "ramadan", "eid"):
+                g = segments(cycles[occasion_mask(cycles, o)].assign(all="all"), ("occ", o), ("all",), margin, credit)
+                if len(g):
+                    r = g.iloc[0]
+                    rows.append([("<b>%s</b>" if o == s_occ else "%s") % escape(t(o)), r.cycles, pct(r.lift, sign=True),
+                                 f"{pct(r.lift_lo, sign=True)} / {pct(r.lift_hi, sign=True)}"])
+            st.markdown(f"#### {t('occ_hist')}")
+            table([t("occasion"), t("cycles"), t("lift"), t("range90")], rows, 1)
+            st.caption(t("occ_hist_n"))
 
 # ------------------------------------------------------------ tab 5: model
 with tab5:
@@ -457,7 +501,7 @@ with tab6:
         st.subheader(t("c_t"))
         share = weekly.loc[weekly.mechanic == "uncoded", "discount"].sum() / weekly.discount.sum() if weekly.discount.sum() else np.nan
         st.markdown("\n".join(f"- {t(f'c_{i}', x=pct(share)) if i == 3 else t(f'c_{i}')}" for i in range(1, 10)))
-    t1 = test1_baseline_table(cyc, margin, credit)
+    t1 = test1_baseline_table(seg_cyc, margin, credit)
     if len(t1):
         st.subheader(t("t1_title"))
         stab_color = {"holds": "keep", "uncertain": "modify", "reverses": "stop"}

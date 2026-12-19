@@ -135,8 +135,10 @@ def render(d, episodes, cal, ui):
             st.caption(t("dep_n"))
         st.markdown(f"#### {t('chan_t')}" if g.channel.nunique() > 1 else "")
         q = g.groupby("channel").agg(n=("net", "size"), net=("net", "sum"), promo=("promo", "sum"), disc=("discount", "sum"), inv=("inv", "sum"))
+        if len(q) > 1:
+            q.loc["ALL"] = q.sum()
         table([t(x) for x in ("channel", "customers", "k_revenue", "per_cust", "freq", "basket", "k_depth", "dep")],
-              [[ch_name(i), num(r.n), mad(r.net), mad(r.net / r.n), f"{r.inv / r.n / months:.1f}", mad(r.net / r.inv),
+              [[f"<b>{ch_name(i)}</b>" if i == "ALL" else ch_name(i), num(r.n), mad(r.net), mad(r.net / r.n), f"{r.inv / r.n / months:.1f}", mad(r.net / r.inv),
                 pct(r.disc / (r.net + r.disc), 1), pct(r.promo / r.net)] for i, r in q.iterrows()], 1)
 
     # -------------------------------------------------------- brands, products

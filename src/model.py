@@ -383,9 +383,39 @@ def repurchase_rate(cyc, promoted):
     return float((g.after >= .9 * g.exp).mean()) if len(g) >= 10 else np.nan
 
 
-def simulate(bundle, cyc, brand, channel, mechanic, depth, cycles, participation, margin, credit=1.0):
-    """Score the promo on last year's real customer contexts for a brand x channel."""
-    ctx = cyc[(cyc.brand == brand) & (cyc.channel == channel) & cyc.supported]
+OCCASIONS = {"normal": (0, 0), "ramadan": (7, 0), "eid": (0, 2)}  # (ramadan_days, eid_days) in the launch week
+
+
+def occasion_mask(cyc, occasion):
+    """Cycles whose launch week falls in the occasion."""
+    if occasion == "eid":
+        return cyc.eid_days > 0
+    if occasion == "ramadan":
+        return (cyc.ramadan_days > 0) & (cyc.eid_days == 0)
+    return (cyc.ramadan_days == 0) & (cyc.eid_days == 0)
+
+
+def in_season(ctx, month, occasion, k):
+    """Move customer contexts to the k-th cycle after a launch in `month`.
+
+    The occasion applies to the launch cycle only (Ramadan lasts about one cycle).
+    """
+    x = ctx.copy()
+    if month:
+        m = (month - 1 + int(k * HORIZON * 7 / 30.44)) % 12 + 1
+        x["month"], x["iso_week"] = m, round((m - .5) * 4.345)
+        x["ramadan_days"] = x["eid_days"] = x["event_days"] = 0
+    if occasion != "normal" and k == 0:
+        x["ramadan_days"], x["eid_days"] = OCCASIONS[occasion]
+        x["event_days"] = x["eid_days"]
+    return x
+
+
+def simulate(bundle, cyc, brand, channel, mechanic, depth, cycles, participation, margin, credit=1.0,
+             month=None, occasion="normal"):
+    """Score the promo on last year's real customer contexts for a brand and channel ("ALL" = both)."""
+    in_channel = (cyc.channel == channel) | (channel == "ALL")
+    ctx = cyc[(cyc.brand == brand) & in_channel & cyc.supported]
     ctx = ctx[ctx.week_start > cyc.week_start.max() - pd.Timedelta(weeks=52)]
     if len(ctx) < 10:
         return None
@@ -393,15 +423,19 @@ def simulate(bundle, cyc, brand, channel, mechanic, depth, cycles, participation
     # ref.cost spans the 4-week cycle, so coverage scales the depth ratio consistently against 4-week (base + uplift).
     list_cost = (ref.depth / (1 - ref.depth) * ref.actual.clip(lower=0)).sum()
     coverage = float(np.clip(ref.cost.sum() / max(list_cost, 1e-9), 0, 1.5))
-    base = ctx.baseline.sum() / (52 / HORIZON) * participation
-    lifts = []
+    year_avg = ctx.baseline.sum() / (52 / HORIZON) * participation
+    lifts, bases = [], []
     for k in range(cycles):
-        x = ctx.assign(mechanic=mechanic, depth=depth)
+        x = in_season(ctx, month, occasion, k).assign(mechanic=mechanic, depth=depth)
+        if month or occasion != "normal":
+            x["baseline"] = np.maximum(bundle["mu0"].predict(x)[0], 20.0)
+            x["log_baseline"] = np.log(x.baseline)
+        bases.append(year_avg * x.baseline.sum() / ctx.baseline.sum())
         if k:  # repeated promotion: recent promo exposure builds up over 12 weeks
             x["promo_share_12w"] = np.maximum(x.promo_share_12w.fillna(0), min(1, k * HORIZON / 12))
         r = bundle["model"].predict(encode(x, bundle["features"], bundle["levels"]))
-        lifts.append(float(np.average(r, weights=ctx.baseline)) - 1)
-    lift = np.array(lifts)
+        lifts.append(float(np.average(r, weights=x.baseline)) - 1)
+    lift, base = np.array(lifts), np.array(bases)
     uplift = base * lift
     c_rate = depth / (1 - depth) * coverage
     cost = c_rate * (base + uplift)
@@ -409,11 +443,12 @@ def simulate(bundle, cyc, brand, channel, mechanic, depth, cycles, participation
     # Closed-form break-even lift independent of predicted lift: solves margin*(u + c*(1+u)) - c*(1+u) = 0.
     denom = margin - (1 - margin) * c_rate
     be_lift = float((1 - margin) * c_rate / denom) if denom > 1e-9 else np.nan
-    return dict(lift=credit * float(lift.mean()), lifts=credit * lift, baseline=base * cycles,
+    return dict(lift=credit * float(uplift.sum() / base.sum()), baseline=float(base.sum()),
+                season=float(base.mean() / year_avg) - 1,
                 uplift=credit * float(uplift.sum()), cost=float(cost.sum()), net=float(net.sum()),
                 roi=float(net.sum() / cost.sum()) if cost.sum() > 0 else np.nan, contexts=len(ctx),
                 breakeven_lift=be_lift,
-                similar=int(((ref.brand == brand) & (ref.channel == channel)
+                similar=int(((ref.brand == brand) & ((ref.channel == channel) | (channel == "ALL"))
                              & ((ref.depth - depth).abs() <= .015)).sum()))
 
 
@@ -441,7 +476,8 @@ def main():
 
     # 3. Refit on everything for measurement and simulation.
     cap = float(df.net4.quantile(WINSOR))
-    full = add_baseline(df, Baseline(df, levels))
+    mu0 = Baseline(df, levels)
+    full = add_baseline(df, mu0)
     full["baseline_same_week"] = np.maximum(Baseline(df, levels, "net1").predict(df)[0], 10.0)
     full["exp_later_disc"] = Baseline(df, levels, "later_disc").predict(df)[0]
     other = full.dropna(subset=["tot4", "tot12"])
@@ -472,6 +508,7 @@ def main():
             "uplift", "cost", "pred_lift", "same_week_actual", "baseline_same_week", "log_baseline",
             "month", "ramadan_days", "event_days", "promo_share_12w", "observed_weeks_last_12", "supported",
             "other_actual", "other_baseline"]
+    keep += [c for c in HISTORY if c not in keep]  # lets the simulator re-score the baseline by season
     cyc[keep].to_pickle(ART / "cycles.pkl")
 
     # Exclude partial March 2018 overlap so Tab 1 KPIs match the stated exclusion rule.
@@ -496,7 +533,7 @@ def main():
     cal[cal.event_names.notna() | cal.is_ramadan][["date", "event_names", "is_ramadan"]].to_pickle(ART / "calendar.pkl")
 
     with open(ART / "model.pkl", "wb") as f:
-        pickle.dump({"model": model, "levels": levels, "features": UPLIFT_FEATURES, "name": best}, f)
+        pickle.dump({"model": model, "mu0": mu0, "levels": levels, "features": UPLIFT_FEATURES, "name": best}, f)
 
     # Committed JSON holds model quality only: no revenue totals, no identifiers.
     metrics = {

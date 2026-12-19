@@ -103,11 +103,11 @@
     }
   },
   "baseline_model_holdout": {
-    "mae": 373.6477729809298,
-    "rmse": 743.8383549693425,
-    "r2": 0.3299033470394157,
-    "naive_mae": 499.63709559772053,
-    "placebo_lift_pct": -2.2667919636567557,
+    "mae": 374.97301107616795,
+    "rmse": 744.5530101348754,
+    "r2": 0.3302950965878262,
+    "naive_mae": 500.96233369295857,
+    "placebo_lift_pct": -2.464335173646759,
     "n": 630
   },
   "sizes": {
@@ -118,7 +118,7 @@
     "supported_promo_cycles": 1476
   },
   "min_controls": 8,
-  "insample_placebo_lift_pct": 0.749466070955429,
+  "insample_placebo_lift_pct": 0.6479930172822224,
   "feature_importance": {
     "log_baseline": 0.48048287022051134,
     "promo_share_12w": 0.16147945868945737,
