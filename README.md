@@ -38,9 +38,16 @@ app/streamlit_app.py   summary, data exploration, performance and Test 1, simula
 app/explore.py         data exploration tab
 app/i18n.py            EN / PT / FR / AR strings
 app/theme.py, brand.py themes, chart styling, ArteDrink concept mark
-notebooks/             EDA_data (what the data is) and EDA_analysis (what it says)
+notebooks/             01_data_overview and 02_exploratory_analysis, see below
 artifacts/             trained model and precomputed results (rebuilt by model.py)
 ```
+
+## Notebooks
+
+Both are saved with their results, so they can be read without running them. They show customer sales, so `src/package.py` leaves them out of the submission file. Running them also needs `pip install jupyter matplotlib`.
+
+1. `01_data_overview.ipynb`: what each original file contains and what to watch out for. Needs the supplied data and step 1 above.
+2. `02_exploratory_analysis.ipynb`: the EDA. What the data says and how it shaped the model. Needs only `artifacts/`.
 
 ## Method
 
