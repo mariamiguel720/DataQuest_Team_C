@@ -16,12 +16,13 @@ for p in (str(ROOT), str(ROOT / "app")):
         sys.path.insert(0, p)
 
 import explore  # noqa: E402
+from brand import mark, shelf  # noqa: E402
 from i18n import LANGS, translator  # noqa: E402
 from src.model import (ART, LAST_WEEK, MECHANICS, cannibalization, economics, occasion_mask,  # noqa: E402
                        repurchase_rate, segment_table, simulate, test1_baseline_table)
 from theme import FAMILY, THEMES, css, style_fig  # noqa: E402
 
-st.set_page_config(page_title="ArteDrink", page_icon="🥤", layout="wide")
+st.set_page_config(page_title="ArteDrink", page_icon="💧", layout="wide")
 
 
 @st.cache_resource
@@ -58,12 +59,18 @@ def sticky(widget, label, *args, key, default, **kw):
     return store[key]
 
 
-# ------------------------------------------------------------------ sidebar
-with st.sidebar:
-    st.markdown('<div class="ad-brand">Arte<b>Drink</b></div>', unsafe_allow_html=True)
-    lang = st.segmented_control("Language · Idioma · Langue · اللغة", list(LANGS), default="EN", key="lang") or "EN"
+# ------------------------------------------------------------------ top bar
+with st.container(key="adtop"):
+    c_logo, c_lang, c_mode = st.columns([6, 2.2, 1.7])
+    with c_lang:
+        lang = st.segmented_control("Language · Idioma · Langue · اللغة", list(LANGS), default="EN", key="lang",
+                                    label_visibility="collapsed") or "EN"
     t = translator(lang)
-    mode = sticky(st.segmented_control, t("theme"), ["dark", "light"], default="dark", key="mode", format_func=t) or "dark"
+    with c_mode:
+        mode = sticky(st.segmented_control, t("theme"), ["light", "dark"], default="light", key="mode", format_func=t,
+                      label_visibility="collapsed") or "light"
+    c_logo.markdown(f'<div class="ad-brand">{mark(THEMES[mode]["primary"], THEMES[mode]["bg"])}<div><b>ArteDrink</b>'
+                    f'<span>{escape(t("platform"))}</span></div></div>', unsafe_allow_html=True)
 C, RTL = THEMES[mode], lang == "AR"
 st.markdown(css(C, RTL), unsafe_allow_html=True)
 
@@ -78,18 +85,23 @@ eda = eda[eda.week_start <= LAST_WEEK]
 BRANDS, CHANNELS = bundle["levels"]["brand"], bundle["levels"]["channel"]
 ch_name = lambda c: t("both" if c == "ALL" else c.lower())  # noqa: E731
 
-with st.sidebar:
-    st.subheader(t("filters"))
-    f_brand = sticky(st.multiselect, t("brand"), BRANDS, placeholder=t("all"), key="f_brand", default=[])
-    f_channel = sticky(st.multiselect, t("channel"), CHANNELS, placeholder=t("all"), format_func=ch_name, key="f_channel", default=[])
-    together = sticky(st.segmented_control, t("view"), ["view_sep", "view_all"], default="view_sep", key="view",
-                      format_func=t, help=t("view_help")) == "view_all"
-    f_mech = sticky(st.multiselect, t("mechanic"), MECHANICS, placeholder=t("all"), format_func=t, key="f_mech", default=[])
-    lo, hi = weekly.week_start.min().date(), eda.date.max().date()
-    f_dates = sticky(st.date_input, t("dates"), min_value=lo, max_value=hi, key="f_dates", default=(lo, hi))
-    st.subheader(t("assumptions"))
-    margin = sticky(st.slider, t("margin"), 5, 70, help=t("margin_help"), key="margin", default=30) / 100
-    credit = sticky(st.slider, t("credit"), 0, 100, step=5, help=t("credit_help"), key="credit", default=100) / 100
+with st.container(key="adbar"):
+    b1, b2, b3, b4, b5, b6 = st.columns([1.35, 1.35, 2.3, 1.9, 2, 1.5], vertical_alignment="bottom")
+    with b1:
+        f_brand = sticky(st.multiselect, t("brand"), BRANDS, placeholder=t("all"), key="f_brand", default=[])
+    with b2:
+        f_channel = sticky(st.multiselect, t("channel"), CHANNELS, placeholder=t("all"), format_func=ch_name, key="f_channel", default=[])
+    with b3:
+        together = sticky(st.segmented_control, t("view"), ["view_sep", "view_all"], default="view_sep", key="view",
+                          format_func=t, help=t("view_help")) == "view_all"
+    with b4:
+        f_mech = sticky(st.multiselect, t("mechanic"), MECHANICS, placeholder=t("all"), format_func=t, key="f_mech", default=[])
+    with b5:
+        lo, hi = weekly.week_start.min().date(), eda.date.max().date()
+        f_dates = sticky(st.date_input, t("dates"), min_value=lo, max_value=hi, key="f_dates", default=(lo, hi))
+    with b6, st.popover(t("assumptions"), width="stretch"):
+        margin = sticky(st.slider, t("margin"), 5, 70, help=t("margin_help"), key="margin", default=30) / 100
+        credit = sticky(st.slider, t("credit"), 0, 100, step=5, help=t("credit_help"), key="credit", default=100) / 100
 
 d0, d1 = f_dates if len(f_dates) == 2 else (f_dates[0] if f_dates else lo, hi)
 
@@ -183,10 +195,14 @@ uncoded_share = wk.loc[wk.mechanic == "uncoded", "discount"].sum() / all_disc if
 keep, mod, stop = (int((seg.verdict == v).sum()) for v in ("keep", "modify", "stop"))
 judged = keep + mod + stop
 strip = "".join(f'<span style="flex:{n};background:{THEMES["dark"][v]}"></span>' for v, n in (("keep", keep), ("modify", mod), ("stop", stop)) if n)
+# The shelf always shows every brand, so a brand filter dims the others instead of hiding them.
+by_brand = weekly[weekly.week_start.between(pd.Timestamp(d0), pd.Timestamp(d1)) & weekly.channel.isin(f_channel or CHANNELS)].groupby("brand").net.sum()
+shares = (by_brand / by_brand.sum()).sort_values(ascending=False) if len(by_brand) and by_brand.sum() > 0 else by_brand.iloc[:0]
 st.markdown(
-    f'<div class="ad-hero"><h1>{escape(t("title"))}</h1><p>{escape(t("question"))}</p>'
+    f'<div class="ad-hero"><div><h1>{escape(t("title"))}</h1><p>{escape(t("question"))}</p>'
     + (f'<div class="ad-strip">{strip}</div><div class="ad-strip-l">'
-       f'{escape(t("strip", k=keep, m=mod, s=stop, n=judged))}</div>' if judged else "") + "</div>", unsafe_allow_html=True)
+       f'{escape(t("strip", k=keep, m=mod, s=stop, n=judged))}</div>' if judged else "") + "</div>"
+    + (shelf(list(shares.items()), f_brand, t("shelf"), lambda s: "<1%" if 0 < s < .01 else pct(s)) if len(shares) else "") + "</div>", unsafe_allow_html=True)
 tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([t(f"tab{i}") for i in range(1, 7)])
 
 
@@ -512,12 +528,11 @@ with tab6:
         st.subheader(t("t1_title"))
         stab_color = {"holds": "keep", "uncertain": "modify", "reverses": "stop"}
         table(
-            [t("brand"), t("channel"), t("mechanic"), t("cycles"), t("t1_base_a"), t("t1_base_b"), t("t1_status")],
-            [[escape(str(r.brand)), escape(ch_name(r.channel)), escape(t(r.mechanic)), r.cycles,
+            [t("brand"), t("channel"), t("mechanic"), t("t1_status"), t("cycles"), t("t1_base_a"), t("t1_base_b")],
+            [[escape(str(r.brand)), escape(ch_name(r.channel)), escape(t(r.mechanic)), chip(stab_color[r.stability], t(r.stability)), r.cycles,
               f"{pct(r.lift_naive, sign=True)} ({t(r.verdict_naive)})",
-              f"{pct(r.lift_gbm, sign=True)} ({t(r.verdict_gbm)})",
-              chip(stab_color[r.stability], t(r.stability))] for r in t1.itertuples()],
-            3,
+              f"{pct(r.lift_gbm, sign=True)} ({t(r.verdict_gbm)})"] for r in t1.itertuples()],
+            4,
         )
         st.caption(t("t1_note"))
     if T is not None:
@@ -530,3 +545,5 @@ with tab6:
         fig.update_yaxes(title="MAD", zeroline=True, zerolinewidth=2)
         plot(fig, "sens")
         st.caption(t("sens_n", m=pct(margin)))
+
+st.markdown(f'<div class="ad-foot">{escape(t("footer"))}</div>', unsafe_allow_html=True)
