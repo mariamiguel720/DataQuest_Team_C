@@ -15,8 +15,10 @@ for p in (str(ROOT), str(ROOT / "app")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+import explore  # noqa: E402
 from i18n import LANGS, translator  # noqa: E402
-from src.model import ART, MECHANICS, economics, segment_table, simulate  # noqa: E402
+from src.model import (ART, MECHANICS, cannibalization, economics, repurchase_rate,  # noqa: E402
+                       segment_table, simulate)
 from theme import FAMILY, THEMES, css, style_fig  # noqa: E402
 
 st.set_page_config(page_title="ArteDrink", page_icon="🥤", layout="wide")
@@ -27,7 +29,8 @@ def load():
     cyc, weekly = pd.read_pickle(ART / "cycles.pkl"), pd.read_pickle(ART / "weekly.pkl")
     with open(ART / "model.pkl", "rb") as f:
         bundle = pickle.load(f)
-    return cyc, weekly, bundle, json.loads((ART / "metrics.json").read_text())
+    eda = [pd.read_pickle(ART / f"{n}.pkl") for n in ("eda", "episodes", "calendar")]
+    return cyc, weekly, bundle, json.loads((ART / "metrics.json").read_text()), eda
 
 
 @st.cache_data(show_spinner=False)
@@ -47,16 +50,18 @@ def sticky(widget, label, *args, key, default, **kw):
 
 # ------------------------------------------------------------------ sidebar
 with st.sidebar:
-    lang = st.segmented_control("Language / Langue / اللغة", list(LANGS), default="EN", key="lang") or "EN"
+    st.markdown('<div class="ad-brand">Arte<b>Drink</b></div>', unsafe_allow_html=True)
+    lang = st.segmented_control("Language · Idioma · Langue · اللغة", list(LANGS), default="EN", key="lang") or "EN"
     t = translator(lang)
     mode = sticky(st.segmented_control, t("theme"), ["dark", "light"], default="dark", key="mode", format_func=t) or "dark"
 C, RTL = THEMES[mode], lang == "AR"
 st.markdown(css(C, RTL), unsafe_allow_html=True)
 
-if not all((ART / f).exists() for f in ("cycles.pkl", "weekly.pkl", "model.pkl", "metrics.json")):
+if not all((ART / f).exists() for f in ("cycles.pkl", "weekly.pkl", "model.pkl", "metrics.json", "eda.pkl",
+                                           "episodes.pkl", "calendar.pkl")):
     st.error(t("missing"))
     st.stop()
-cycles, weekly, bundle, metrics = load()
+cycles, weekly, bundle, metrics, (eda, episodes, calendar) = load()
 BRANDS, CHANNELS = bundle["levels"]["brand"], bundle["levels"]["channel"]
 ch_name = lambda c: t(c.lower())  # noqa: E731
 
@@ -65,7 +70,7 @@ with st.sidebar:
     f_brand = sticky(st.multiselect, t("brand"), BRANDS, placeholder=t("all"), key="f_brand", default=[])
     f_channel = sticky(st.multiselect, t("channel"), CHANNELS, placeholder=t("all"), format_func=ch_name, key="f_channel", default=[])
     f_mech = sticky(st.multiselect, t("mechanic"), MECHANICS, placeholder=t("all"), format_func=t, key="f_mech", default=[])
-    lo, hi = weekly.week_start.min().date(), weekly.week_start.max().date()
+    lo, hi = weekly.week_start.min().date(), eda.date.max().date()
     f_dates = sticky(st.date_input, t("dates"), min_value=lo, max_value=hi, key="f_dates", default=(lo, hi))
     st.subheader(t("assumptions"))
     margin = sticky(st.slider, t("margin"), 5, 70, help=t("margin_help"), key="margin", default=30) / 100
@@ -74,8 +79,8 @@ with st.sidebar:
 d0, d1 = f_dates if len(f_dates) == 2 else (f_dates[0] if f_dates else lo, hi)
 
 
-def scope(df, mech):
-    m = df.week_start.between(pd.Timestamp(d0), pd.Timestamp(d1))
+def scope(df, mech, when="week_start"):
+    m = df[when].between(pd.Timestamp(d0), pd.Timestamp(d1))
     if f_brand:
         m &= df.brand.isin(f_brand)
     if f_channel:
@@ -116,10 +121,13 @@ def ltr(x):
     return f'<bdi dir="ltr">{escape(str(x))}</bdi>'
 
 
+def kpi_card(label, value, sub):
+    return (f'<div class="ad-card"><div class="l">{escape(label)}</div><div class="v">{ltr(value)}</div>'
+            f'<div class="s">{escape(sub)}</div></div>')
+
+
 def kpis(items):
-    st.markdown('<div class="ad-kpis">' + "".join(
-        f'<div class="ad-card"><div class="l">{escape(a)}</div><div class="v">{ltr(v)}</div><div class="s">{escape(s)}</div></div>'
-        for a, v, s in items) + "</div>", unsafe_allow_html=True)
+    st.markdown(f'<div class="ad-kpis">{"".join(kpi_card(*x) for x in items)}</div>', unsafe_allow_html=True)
 
 
 def chip(v, label=None):
@@ -155,27 +163,43 @@ promo_wk = wk[wk.mechanic.isin(f_mech or MECHANICS)]
 all_disc = wk.discount.sum()
 uncoded_share = wk.loc[wk.mechanic == "uncoded", "discount"].sum() / all_disc if all_disc else np.nan
 
-st.title(t("title"))
-st.markdown(t("question"))
-tab1, tab2, tab3, tab4 = st.tabs([t(f"tab{i}") for i in range(1, 5)])
+keep, mod, stop = (int((seg.verdict == v).sum()) for v in ("keep", "modify", "stop"))
+judged = keep + mod + stop
+strip = "".join(f'<span style="flex:{n};background:{THEMES["dark"][v]}"></span>' for v, n in (("keep", keep), ("modify", mod), ("stop", stop)) if n)
+st.markdown(
+    f'<div class="ad-hero"><h1>{escape(t("title"))}</h1><p>{escape(t("question"))}</p>'
+    + (f'<div class="ad-strip">{strip}</div><div class="ad-strip-l">'
+       f'{escape(t("strip", k=keep, m=mod, s=stop, n=judged))}</div>' if judged else "") + "</div>", unsafe_allow_html=True)
+tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([t(f"tab{i}") for i in range(1, 7)])
 
-# -------------------------------------------------------- tab 1: executive
+
+def range_svg(lo, mid, hi):
+    """Point and 90% range on a zero-based scale."""
+    a, b = min(0, lo), max(0, hi)
+    x = lambda v: 2 + 96 * (v - a) / max(b - a, 1e-9)  # noqa: E731
+    return (f'<div class="ad-range" dir="ltr"><i style="left:{x(0)}%"></i><b style="left:{x(lo)}%;width:{x(hi) - x(lo)}%"></b>'
+            f'<u style="left:{x(mid)}%"></u></div>')
+
+
+# ---------------------------------------------------------- tab 1: summary
 with tab1:
     rev, p_net, p_disc = wk.net.sum(), promo_wk.net.sum(), promo_wk.discount.sum()
-    kpis([
-        (t("k_revenue"), mad(rev), t("k_revenue_s")),
-        (t("k_share"), pct(p_net / rev if rev else np.nan), t("k_share_s", x=pct(uncoded_share))),
-        (t("k_depth"), pct(p_disc / (p_net + p_disc) if p_net + p_disc else np.nan, 1), t("k_depth_s")),
-        (t("k_lift"), pct(T.lift, sign=True) if T is not None else "–",
-         t("k_lift_s", lo=pct(T.lift_lo, sign=True), hi=pct(T.lift_hi, sign=True)) if T is not None else ""),
-        (t("k_roi"), pct(T.roi, sign=True) if T is not None else "–",
-         t("k_roi_s", net=mad(T.net, True), cost=mad(T.cost)) if T is not None else ""),
-    ])
+    small = [(t("k_revenue"), mad(rev), t("k_revenue_s")),
+             (t("k_share"), pct(p_net / rev if rev else np.nan), t("k_share_s", x=pct(uncoded_share))),
+             (t("k_depth"), pct(p_disc / (p_net + p_disc) if p_net + p_disc else np.nan, 1), t("k_depth_s"))]
     if T is None:
+        kpis(small)
         note(t("empty"))
     else:
+        small += [(t("eff"), f"{T.efficiency:.1f}" if pd.notna(T.efficiency) else "–", t("eff_s")), (t("cost"), mad(T.cost), ""),
+                  (t("k_profit"), mad(T.net, True), t("k_profit_s", roi=pct(T.roi, sign=True), m=pct(margin)))]
+        st.markdown(
+            f'<div class="ad-top"><div class="ad-card ad-main"><div class="l">{escape(t("nir"))}</div>'
+            f'<div class="v">{ltr(mad(T.uplift, True))}</div><div class="s">{escape(t("nir_s", lo=mad(T.nir_lo, True), hi=mad(T.nir_hi, True)))}</div>'
+            f'{range_svg(T.nir_lo, T.uplift, T.nir_hi)}<div class="s">{escape(t("nir_lift", x=pct(T.lift, sign=True)))}</div></div>'
+            f'<div class="ad-kpis">{"".join(kpi_card(*x) for x in small)}</div></div>', unsafe_allow_html=True)
         is_p = cyc.mechanic != "none"
-        note(t("coverage", n=f"{int((is_p & cyc.supported).sum()):,}", m=f"{int(is_p.sum()):,}"))
+        st.caption(t("coverage", n=f"{int((is_p & cyc.supported).sum()):,}", m=f"{int(is_p.sum()):,}"))
 
         st.subheader(t("actions"))
         good = seg[seg.verdict == "keep"].sort_values("net", ascending=False)
@@ -185,7 +209,7 @@ with tab1:
 
         def card(color, label, name, body):
             head = f"<h4>{escape(name)}</h4>" if name else ""
-            cards.append(f'<div class="ad-card">{chip(color, label)}{head}<p>{escape(body)}</p></div>')
+            cards.append(f'<div class="ad-card" style="border-top:3px solid {C[color]}">{chip(color, label)}{head}<p>{escape(body)}</p></div>')
 
         if len(good):
             r = good.iloc[0]
@@ -215,31 +239,57 @@ with tab1:
         st.caption(t("rule"))
         order = {"keep": 0, "modify": 1, "stop": 2, "insufficient": 3}
         view = seg.assign(o=seg.verdict.map(order)).sort_values(["o", "net"], ascending=[True, False])
-        heads = [t(k) + (" (MAD)" if k in ("cost", "net") else "") for k in (
-            "verdict", "brand", "channel", "mechanic", "cycles", "lift", "cost", "net", "roi", "p_profit", "breakeven")]
+        heads = [t("verdict"), t("brand"), t("channel"), t("mechanic"), t("cycles"), t("lift"), "NIR (MAD)",
+                 t("cost") + " (MAD)", t("eff"), t("net") + " (MAD)", t("p_profit")]
 
         def seg_rows(v):
-            return [[chip(r.verdict), r.brand, escape(ch_name(r.channel)), escape(t(r.mechanic)), r.cycles,
-                     pct(r.lift, sign=True), num(r.cost), num(r.net, True), pct(r.roi, sign=True), prob(r.p_profit),
-                     pct(r.breakeven_margin)] for r in v.itertuples()]
-        if (view.verdict != "insufficient").any():
+            return [[chip(r.verdict), f"<b>{r.brand}</b>", escape(ch_name(r.channel)), escape(t(r.mechanic)), r.cycles,
+                     pct(r.lift, sign=True), num(r.uplift, True), num(r.cost),
+                     f"{r.efficiency:.1f}" if pd.notna(r.efficiency) else "–", num(r.net, True), prob(r.p_profit)]
+                    for r in v.itertuples()]
+        if judged:
             table(heads, seg_rows(view[view.verdict != "insufficient"]), 4)
         rest = view[view.verdict == "insufficient"]
         if len(rest):
             with st.expander(f'{t("insufficient")} ({len(rest)})'):
                 table(heads, seg_rows(rest), 4)
 
-# ------------------------------------------------------ tab 2: performance
+# ---------------------------------------------------------- tab 2: explore
 with tab2:
+    ep = scope(episodes, False, "first_active_week")
+    explore.render(scope(eda, False, "date"), ep, calendar, dict(
+        t=t, C=C, plot=plot, kpis=kpis, table=table, pct=pct, mad=mad, num=num, ch_name=ch_name, style_fig=style_fig, family=FAMILY))
+
+# ------------------------------------------------------ tab 3: performance
+with tab3:
     if T is None:
         note(t("empty"))
     else:
+        left, right = st.columns([3, 2], gap="medium")
+        with left:
+            fig = go.Figure(go.Waterfall(
+                x=[t("wf_lift"), t("wf_dip"), "NIR"], y=[T.spike, -T.dip, T.uplift], measure=["relative", "relative", "total"], width=.5,
+                text=[mad(T.spike, True), mad(-T.dip, True), mad(T.uplift, True)], textposition="outside", cliponaxis=False,
+                textfont=dict(color=C["text"]), connector=dict(line=dict(color=C["neutral"], width=1)),
+                increasing=dict(marker=dict(color=C["free"])), decreasing=dict(marker=dict(color=C["stop"])),
+                totals=dict(marker=dict(color=C["accent"])), hovertemplate="%{x}: %{text}<extra></extra>"))
+            style_fig(fig, C, 360, legend=False).update_layout(title_text=t("wf_t"))
+            fig.update_yaxes(title="MAD", range=[min(0, T.spike, T.uplift) * 1.2, max(T.spike, T.uplift, T.spike - T.dip, 1) * 1.18])
+            plot(fig, "wf")
+        with right:
+            lo_, hi_ = -T.dip_hi, -T.dip_lo
+            note(t("dip_yes" if hi_ < 0 else "dip_gain" if lo_ > 0 else "dip_none", lo=mad(lo_, True), hi=mad(hi_, True)))
+            can = cannibalization(cyc)
+            cards = [kpi_card(t("cannib"), pct(can[0], 1, True), t("cannib_s", lo=pct(can[1], sign=True), hi=pct(can[2], sign=True)))] if can else []
+            # The unpromoted comparison ignores the mechanic filter, which would remove it.
+            cards.append(kpi_card(t("repurch"), pct(repurchase_rate(cyc, True)), t("repurch_s", x=pct(repurchase_rate(scope(cycles, False), False)))))
+            st.markdown(f'<div class="ad-stack">{"".join(cards)}</div>', unsafe_allow_html=True)
+
         pts = seg[seg.cycles >= 10]
         if len(pts):
             fig = go.Figure()
             xmax = float(pts.cost_rate.max()) * 1.15 + .01
-            fig.add_scatter(x=[0, xmax], y=[0, xmax * (1 - margin) / margin], mode="lines",
-                            line=dict(color=C["neutral"], width=2, dash="dash"),
+            fig.add_scatter(x=[0, xmax], y=[0, xmax * (1 - margin) / margin], mode="lines", line=dict(color=C["neutral"], width=2, dash="dash"),
                             name=t("be_line", m=pct(margin)), hoverinfo="skip")
             for fam in ("pct", "free", "uncoded"):
                 q = pts[pts.mechanic.map(FAMILY) == fam]
@@ -263,17 +313,16 @@ with tab2:
                                    yshift=np.sqrt(r.baseline / pts.baseline.max()) * 21 + 15, font=dict(color=C["text"], size=12))
             style_fig(fig, C, 480).update_layout(title_text=t("quad_t"))
             fig.update_xaxes(title=t("quad_x"), tickformat=".0%", range=[0, xmax])
-            fig.update_yaxes(title=t("quad_y"), tickformat="+.0%",
-                             range=[min(0, pts.lift.min()) - .12, pts.lift.max() * 1.15 + .1])
+            fig.update_yaxes(title=t("quad_y"), tickformat="+.0%", range=[min(0, pts.lift.min()) - .12, pts.lift.max() * 1.15 + .1])
             plot(fig, "quad")
             st.caption(t("quad_note"))
             with st.expander(t("table_view")):
-                table([t(k) for k in ("brand", "channel", "mechanic", "cycles", "quad_y", "quad_x", "net")],
+                table([t(k) for k in ("brand", "channel", "mechanic", "cycles", "quad_y", "quad_x", "breakeven", "net")],
                       [[r.brand, escape(ch_name(r.channel)), escape(t(r.mechanic)), r.cycles, pct(r.lift, sign=True),
-                        pct(r.cost_rate, 1), mad(r.net, True)] for r in pts.sort_values("net", ascending=False).itertuples()], 3)
+                        pct(r.cost_rate, 1), pct(r.breakeven_margin), mad(r.net, True)]
+                       for r in pts.sort_values("net", ascending=False).itertuples()], 3)
 
-        cols = st.columns(3)
-        for col, dim, fmt in zip(cols, ("brand", "channel", "mechanic"), (str, ch_name, t)):
+        for col, dim, fmt in zip(st.columns(3), ("brand", "channel", "mechanic"), (str, ch_name, t)):
             g = segments(cyc, SIG, (dim,), margin, credit)
             g = g[g.cycles >= 10].sort_values("lift")
             fig = go.Figure(go.Bar(
@@ -290,25 +339,11 @@ with tab2:
                 plot(fig, f"by_{dim}")
         st.caption(t("ci_note"))
 
-        q = cyc[(cyc.mechanic != "none") & cyc.supported].groupby("mechanic")[
-            ["same_week_actual", "baseline_same_week", "actual", "baseline"]].sum().reindex(MECHANICS).dropna()
-        fig = go.Figure()
-        for name, a, b, color in ((t("same_week"), "same_week_actual", "baseline_same_week", C["neutral"]),
-                                  (t("four_week"), "actual", "baseline", C["accent"])):
-            v = q[a] / q[b] - 1
-            fig.add_bar(x=[t(m) for m in q.index], y=v, name=name, marker=dict(color=color, cornerradius=4),
-                        text=[pct(x, sign=True) for x in v], textposition="outside", cliponaxis=False, textfont=dict(color=C["text"]),
-                        hovertemplate="%{x}<br>" + name + ": %{y:+.0%}<extra></extra>")
-        style_fig(fig, C, 380).update_layout(title_text=t("spike_t"), bargap=.35, bargroupgap=.06)
-        fig.update_yaxes(tickformat="+.0%", rangemode="tozero")
-        plot(fig, "spike")
-        st.caption(t("spike_n"))
-
-# ------------------------------------------------ tab 3: model + simulator
-with tab3:
-    st.subheader(t("sim_t"))
+# -------------------------------------------------------- tab 4: simulator
+with tab4:
     left, right = st.columns([1, 2], gap="large")
     with left:
+        st.subheader(t("sim_t"))
         s_brand = sticky(st.selectbox, t("brand"), BRANDS, key="s_brand", default="SLV" if "SLV" in BRANDS else BRANDS[0])
         s_ch = sticky(st.selectbox, t("channel"), CHANNELS, format_func=ch_name, key="s_ch", default=CHANNELS[-1])
         s_mech = sticky(st.selectbox, t("mechanic"), MECHANICS[:4], format_func=t, key="s_mech", default=MECHANICS[0])
@@ -323,27 +358,27 @@ with tab3:
         if sim is None:
             note(t("sim_none"))
         else:
-            kpis([
-                (t("r_lift"), pct(sim["lift"], sign=True), t("r_be", x=pct(sim["breakeven_lift"], sign=True))),
-                (t("uplift"), mad(sim["uplift"], True), t("r_base", x=mad(sim["baseline"]))),
-                (t("cost"), mad(sim["cost"]), ""),
-                (t("net"), mad(sim["net"], True), t("sim_good") if sim["net"] > 0 else t("sim_bad")),
-                (t("roi"), pct(sim["roi"], sign=True), ""),
-            ])
+            ok = sim["net"] > 0
+            st.markdown(
+                f'<div class="ad-card ad-main" style="border-color:{C["keep" if ok else "stop"]};margin-bottom:12px">'
+                f'{chip("keep" if ok else "stop", t("sim_good" if ok else "sim_bad"))}<div class="l" style="margin-top:10px">{escape(t("net"))}</div>'
+                f'<div class="v">{ltr(mad(sim["net"], True))}</div><div class="s">{escape(t("k_profit_s", roi=pct(sim["roi"], sign=True), m=pct(margin)))}</div></div>',
+                unsafe_allow_html=True)
+            kpis([(t("r_lift"), pct(sim["lift"], sign=True), t("r_be", x=pct(sim["breakeven_lift"], sign=True))),
+                  (t("uplift"), mad(sim["uplift"], True), t("r_base", x=mad(sim["baseline"]))), (t("cost"), mad(sim["cost"]), "")])
             if sim["similar"] < 20:
                 note("⚠ " + t("sim_thin", n=sim["similar"]))
             hist = segments(cycles, "full", ("brand", "channel", "mechanic"), margin, credit)
             h = hist[(hist.brand == s_brand) & (hist.channel == s_ch) & (hist.mechanic == s_mech)]
             if len(h) and h.iloc[0].cycles >= 10:
                 r = h.iloc[0]
-                st.caption(t("sim_hist", lift=pct(r.lift, sign=True), lo=pct(r.lift_lo, sign=True),
-                             hi=pct(r.lift_hi, sign=True), n=r.cycles))
+                st.caption(t("sim_hist", lift=pct(r.lift, sign=True), lo=pct(r.lift_lo, sign=True), hi=pct(r.lift_hi, sign=True), n=r.cycles))
             grid = np.arange(.05, .2501, .01)
             nets = [simulate(bundle, cycles, s_brand, s_ch, s_mech, float(d), **args)["net"] for d in grid]
             fig = go.Figure(go.Scatter(x=grid, y=nets, mode="lines", line=dict(color=C["free"], width=2), showlegend=False,
                                        hovertemplate="%{x:.0%}: %{y:,.0f} MAD<extra></extra>"))
-            fig.add_scatter(x=[s_depth], y=[sim["net"]], mode="markers+text", text=[t("your_choice")],
-                            textposition="top center", textfont=dict(color=C["text"]), showlegend=False,
+            fig.add_scatter(x=[s_depth], y=[sim["net"]], mode="markers+text", text=[t("your_choice")], textposition="top center",
+                            textfont=dict(color=C["text"]), showlegend=False,
                             marker=dict(size=12, color=C["accent"], line=dict(color=C["card"], width=2)),
                             hovertemplate="%{x:.0%}: %{y:,.0f} MAD<extra></extra>")
             style_fig(fig, C, 320, legend=False).update_layout(title_text=t("curve_t"))
@@ -351,18 +386,32 @@ with tab3:
             fig.update_yaxes(title="MAD", zeroline=True, zerolinewidth=2)
             plot(fig, "curve")
 
-    st.subheader(t("perf_t"))
+# ------------------------------------------------------------ tab 5: model
+with tab5:
     cv, ho, bh, best = metrics["cv"], metrics["holdout"], metrics["baseline_model_holdout"], metrics["selected_model"]
-    bench = ho["Constant lift (benchmark)"]["mae"]
+    bench, hb = ho["Constant lift (benchmark)"]["mae"], ho[best]
+    st.subheader(t("how_t"))
+    st.markdown('<div class="ad-steps">' + "".join(
+        f'<div class="ad-card"><div class="n">{i}</div><h4>{escape(t(f"s{i}"))}</h4><p>{escape(t("s3b", m=best) if i == 3 else t(f"s{i}b"))}</p></div>'
+        for i in range(1, 5)) + "</div>", unsafe_allow_html=True)
+    st.subheader(t("perf_t"))
     st.markdown("- " + t("perf_base", g=pct(1 - bh["mae"] / bh["naive_mae"]), p=pct(bh["placebo_lift_pct"] / 100, 1, True))
-                + "\n- " + t("perf_better" if ho[best]["mae"] < bench else "perf_worse",
-                             a=f"{ho[best]['mae']:,.0f}", b=f"{bench:,.0f}"))
-    table([t("model"), f"MAE {t('cv')}", f"MAE {t('holdout')}", f"RMSE {t('holdout')}", f"R² {t('holdout')}",
-           t("up_r2"), t("dir")],
+                + "\n- " + t("perf_better" if hb["mae"] < bench else "perf_worse", a=f"{hb['mae']:,.0f}", b=f"{bench:,.0f}"))
+    st.subheader(t("mg_t"))
+    guide = [(t("mg_placebo"), pct(bh["placebo_lift_pct"] / 100, 1, True), "keep", "u_yes", "mg_placebo_b"),
+             ("MAE", f"{hb['mae']:,.0f} MAD", "keep", "u_yes", "mg_mae_b"),
+             (t("mg_total"), pct(hb["total_uplift_error_pct"] / 100, 1, True), "keep", "u_yes", "mg_total_b"),
+             (t("up_r2"), f"{hb['uplift_r2']:.2f}", "modify", "u_ok", "mg_up_b"),
+             ("RMSE", f"{hb['rmse']:,.0f} MAD", "modify", "u_ok", "mg_rmse_b"),
+             ("R²", f"{hb['r2']:.2f}", "stop", "u_no", "mg_r2_b"),
+             (t("dir"), pct(hb["direction_accuracy"]), "stop", "u_no", "mg_dir_b")]
+    table([t("metric"), t("value"), t("use"), t("why")],
+          [[f"<b>{escape(a)}</b>", ltr(v), chip(c, t(u)), f'<span class="wrap">{escape(t(b))}</span>'] for a, v, c, u, b in guide], 9)
+    st.subheader(t("comp_t"))
+    table([t("model"), f"MAE {t('cv')}", f"MAE {t('holdout')}", f"RMSE {t('holdout')}", t("up_r2"), t("mg_total")],
           [[ltr(n) + (f' {chip("keep", t("selected"))}' if n == best else ""), f"{cv[n]['mae']:,.0f}", f"{v['mae']:,.0f}",
-            f"{v['rmse']:,.0f}", f"{v['r2']:.2f}", f"{v['uplift_r2']:.2f}", pct(v["direction_accuracy"])]
-           for n, v in ho.items()], 1)
-    st.caption(t("perf_note", x=pct(ho[best]["always_positive_accuracy"])))
+            f"{v['rmse']:,.0f}", f"{v['uplift_r2']:.2f}", pct(v["total_uplift_error_pct"] / 100, 1, True)] for n, v in ho.items()], 1)
+    st.caption(t("perf_note", x=pct(hb["always_positive_accuracy"])))
     imp = list(metrics["feature_importance"].items())[::-1]
     f_name = lambda f: t(f) if f in ("brand", "channel", "mechanic") else t(f"f_{f}")  # noqa: E731
     fig = go.Figure(go.Bar(x=[v for _, v in imp], y=[f_name(f) for f, _ in imp], orientation="h", width=.6,
@@ -373,14 +422,21 @@ with tab3:
     fig.update_xaxes(title=t("imp_x"), tickformat=".0%")
     plot(fig, "imp")
 
-# ----------------------------------------------------- tab 4: methodology
-with tab4:
+# -------------------------------------------------- tab 6: method and KPIs
+with tab6:
+    st.subheader(t("kpi_t"))
+    glossary = [("nir", "g_nir", "tab1"), ("eff", "g_eff", "tab1"), ("cost", "g_cost", "tab1"), ("net", None, "tab1"), ("breakeven", "g_be", "tab3"),
+                ("cannib", "g_can", "tab3"), ("repurch", "g_rep", "tab3"), ("k_depth", "g_rate", "tab2"), ("dep", "g_share", "tab2"), ("season", "g_season", "tab2")]
+    formula = {"net": t("m_3").split(". ")[0].split("=", 1)[-1].strip()}
+    formula["net"] = formula["net"][:1].upper() + formula["net"][1:]
+    table([t("kpi"), t("formula"), t("where")],
+          [[f"<b>{escape(t(k))}</b>", f'<span class="wrap">{escape(t(f) if f else formula[k])}</span>', escape(t(w))] for k, f, w in glossary], 9)
+    with st.expander(t("out_t")):
+        st.markdown("\n".join(f"- {t(f'out_{i}', n=eda.customer.nunique()) if i == 1 else t(f'out_{i}')}" for i in range(1, 6)))
     a, b = st.columns(2, gap="large")
     with a:
         st.subheader(t("m_t"))
-        st.markdown("\n".join(f"- {x}" for x in (
-            t("m_1"), t("m_2"), t("m_3"), t("m_4", d=metrics["test_start"], w=metrics["purge_weeks"]))))
-        st.subheader(t("cov_t"))
+        st.markdown("\n".join(f"- {x}" for x in (t("m_1"), t("m_2"), t("m_3"), t("m_4", d=metrics["test_start"], w=metrics["purge_weeks"]))))
         z = metrics["sizes"]
         table([t("cov_t"), ""], [
             [escape(t("cov_rows")), f"{int(weekly.rows.sum()):,}"], [escape(t("cov_period")), f"{lo} → {hi}"],
@@ -395,8 +451,7 @@ with tab4:
         raw = cyc[(cyc.mechanic != "none") & cyc.supported][["uplift", "cost"]].sum()
         xs = np.arange(0, 1.01, .1)
         fig = go.Figure(go.Scatter(x=xs, y=[economics(raw.uplift, raw.cost, margin, x) for x in xs], mode="lines+markers",
-                                   line=dict(color=C["free"], width=2), marker=dict(size=8),
-                                   hovertemplate="%{x:.0%}: %{y:,.0f} MAD<extra></extra>"))
+                                   line=dict(color=C["free"], width=2), marker=dict(size=8), hovertemplate="%{x:.0%}: %{y:,.0f} MAD<extra></extra>"))
         style_fig(fig, C, 320, legend=False).update_layout(title_text=t("sens_t"))
         fig.update_xaxes(title=t("credit"), tickformat=".0%")
         fig.update_yaxes(title="MAD", zeroline=True, zerolinewidth=2)

@@ -4,7 +4,7 @@ A Streamlit decision-support app for one Sales Manager question:
 
 > Which promotions should ArteDrink run, modify or stop across its portfolio to maximise profitable incremental sales?
 
-It gives a Keep / Modify / Stop verdict per brand, channel and mechanic, and a simulator for planning new promotions. Available in English, French and Arabic, with dark and light themes.
+It gives a Keep / Modify / Stop verdict per brand, channel and mechanic, and a simulator for planning new promotions. Available in English, Portuguese, French and Arabic, with dark and light themes.
 
 ## Data is not included
 
@@ -12,7 +12,7 @@ Raw and processed ArteDrink data is confidential and excluded by `.gitignore`, a
 
 ## Run it
 
-1. Place the gold tables in `data/processed_v2/gold/`. The model needs `fact_sales.csv` and `mart_model_features.csv`.
+1. Place the gold tables in `data/processed_v2/gold/`. The model needs `fact_sales.csv`, `mart_model_features.csv`, `fact_promotion_episodes.csv` and `dim_date.csv`.
 2. Install, train (about 20 seconds) and start:
 
 ```bash
@@ -27,8 +27,9 @@ On macOS, XGBoost needs OpenMP (`brew install libomp`). Without XGBoost, trainin
 
 ```
 src/model.py           data preparation, training, evaluation, verdict and simulation logic
-app/streamlit_app.py   four-tab dashboard
-app/i18n.py            EN / FR / AR strings
+app/streamlit_app.py   dashboard: summary, data exploration, performance, simulator, model, method
+app/explore.py         data exploration tab
+app/i18n.py            EN / PT / FR / AR strings
 app/theme.py           themes, RTL styles, chart styling
 artifacts/             metrics.json (committed), model and scored tables (ignored)
 .streamlit/config.toml default theme
@@ -37,7 +38,8 @@ artifacts/             metrics.json (committed), model and scored tables (ignore
 ## Method
 
 - **Unit:** a purchase cycle, i.e. one customer and brand over 4 weeks starting with a purchase. Cycles do not overlap.
-- **Why 4 weeks:** same-week lift is +184% to +340% by mechanic, because promotions attach to large orders and customers stock up. Over 4 weeks it is +33% to +73%.
+- **NIR (net incremental revenue):** promo-week lift minus any dip in weeks 2 to 4. Across measured cycles it is +1.00M MAD (90% range 0.68M to 1.40M) on 190k MAD of promo cost.
+- **Post-promo dip and cannibalization:** neither is detectable in total. The weeks 2 to 4 change is +56k MAD (90% range -85k to +199k) and other-brand sales change by +1.6% (-4% to +7%). Cannibalization is reported but not subtracted, to avoid double counting.
 - **Baseline model:** gradient boosting trained only on cycles that start without a promotion signal, then calibrated per customer and brand.
 - **Uplift model:** predicts the multiplier over baseline from mechanic, discount level, brand, channel, customer history and calendar.
 - **Comparison rule:** lift is measured only where the customer and brand has at least 8 unpromoted purchase weeks (1,476 of 3,577 promotion cycles).

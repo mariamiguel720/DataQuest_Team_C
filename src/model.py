@@ -1,8 +1,8 @@
 """Promotion uplift model for ArteDrink.
 
 Unit of analysis: a *purchase cycle* = customer x brand, anchored on a week with a
-purchase, with the outcome measured over that week and the 3 following ones. The
-4-week window nets out stock-up (pull-forward), which makes same-week lift look huge.
+purchase, with the outcome measured over that week and the 3 following ones, so any
+post-promo dip is already netted out: NIR = promo-week lift - dip in weeks 2 to 4.
 
 Stage 1  counterfactual   mu0(x): expected cycle revenue, trained on cycles whose
                           anchor week has no promotion signal, then calibrated per
@@ -60,7 +60,7 @@ UPLIFT_FEATURES = ["mechanic", "depth", "brand", "channel", "log_baseline", "mon
 
 # --------------------------------------------------------------------- data
 def load_sales() -> pd.DataFrame:
-    s = pd.read_csv(GOLD / "fact_sales.csv", low_memory=False, parse_dates=["week_start"])
+    s = pd.read_csv(GOLD / "fact_sales.csv", low_memory=False, parse_dates=["week_start", "date"])
     benefit = s.discount_mad.gt(0) | s.free_quantity_source.gt(0)
     s["mechanic"] = np.select(
         [s.b_promotype.eq("% DISCOUNT"), s.c_promotype.eq("REMISE"),
@@ -93,6 +93,17 @@ def build_cycles(s: pd.DataFrame) -> pd.DataFrame:
         panel[dst] = sum(g[src].shift(-i) for i in range(HORIZON))
     df = wk.merge(feats[KEY + [c for c in HISTORY if c in feats] + ["period_within_bounds"]], on=KEY)
     df = df.merge(panel[KEY + ["net4", "disc4"]], on=KEY)
+
+    # The same customer's purchases of the other brands, for the cannibalization check.
+    tot = s.groupby(["customer_id", "week_start"]).net_revenue_mad.sum().unstack(fill_value=0.0)
+    tot = tot.reindex(columns=pd.date_range(s.week_start.min(), s.week_start.max(), freq="7D"), fill_value=0.0)
+    long = pd.DataFrame({"tot4": sum(tot.shift(-i, axis=1) for i in range(HORIZON)).stack(),
+                         "tot12": sum(tot.shift(i, axis=1) for i in range(1, 13)).stack()})
+    df = df.merge(long.rename_axis(["customer_id", "week_start"]).reset_index(), how="left",
+                  on=["customer_id", "week_start"])
+    own12 = df.rolling_mean_12.fillna(0) * df.observed_weeks_last_12.fillna(0)
+    df["other4"] = (df.tot4 - df.net4).clip(lower=0)
+    df["other12"] = (df.tot12 - own12).clip(lower=0)
 
     df = df.sort_values(["customer_id", "brand", "week_start"]).reset_index(drop=True)
     grp = df.groupby(["customer_id", "brand"])
@@ -137,17 +148,17 @@ def encode(df: pd.DataFrame, cols: list[str], levels: dict) -> pd.DataFrame:
 class Baseline:
     """Counterfactual model. Poisson loss targets the mean (no log-retransform bias)."""
 
-    def __init__(self, df, levels, target="net4"):
+    def __init__(self, df, levels, target="net4", features=BASE_FEATURES):
         # Same cap for promoted and control outcomes, otherwise lift is biased upward.
-        self.levels = levels
+        self.levels, self.features = levels, features
         tr = df[df.mechanic == "none"]
         y = tr[target].clip(upper=df[target].quantile(WINSOR))
         self.gbm = HistGradientBoostingRegressor(
             loss="poisson", max_iter=200, learning_rate=.05, max_leaf_nodes=12,
             min_samples_leaf=30, l2_regularization=5, random_state=SEED,
-            categorical_features=[BASE_FEATURES.index(c) for c in CATS],
-        ).fit(encode(tr, BASE_FEATURES, levels), y)
-        d = tr[["customer", "brand"]].assign(y=y, b=self.gbm.predict(encode(tr, BASE_FEATURES, levels)))
+            categorical_features=[features.index(c) for c in CATS],
+        ).fit(encode(tr, features, levels), y)
+        d = tr[["customer", "brand"]].assign(y=y, b=self.gbm.predict(encode(tr, features, levels)))
         g = d.groupby(["customer", "brand"]).agg(y=("y", "sum"), b=("b", "sum"), controls=("y", "size"))
         k = SHRINK * d.b.mean()
         g["factor"] = (g.y + k) / (g.b + k)
@@ -155,7 +166,7 @@ class Baseline:
 
     def predict(self, df):
         c = df[["customer", "brand"]].merge(self.calib, how="left", on=["customer", "brand"])
-        pred = self.gbm.predict(encode(df, BASE_FEATURES, self.levels)) * c.factor.fillna(1).to_numpy()
+        pred = self.gbm.predict(encode(df, self.features, self.levels)) * c.factor.fillna(1).to_numpy()
         return pred, c.controls.fillna(0).to_numpy()
 
 
@@ -274,13 +285,14 @@ def segment_table(cyc, by, margin, credit=1.0, min_cycles=20, min_customers=5, d
     rows = []
     for key, g in d.groupby(by, observed=True):
         key = key if isinstance(key, tuple) else (key,)
-        c = g.groupby("customer")[["uplift", "baseline", "cost"]].sum().to_numpy()
+        c = g.assign(spike=g.same_week_actual - g.baseline_same_week).groupby("customer")[
+            ["uplift", "baseline", "cost", "spike"]].sum().to_numpy()
         rng = np.random.default_rng(SEED)
         weights = rng.multinomial(len(c), np.full(len(c), 1 / len(c)), size=draws)
         b = weights @ c
         lift_b = credit * b[:, 0] / np.maximum(b[:, 1], 1e-9)
         net_b = economics(b[:, 0], b[:, 2], margin, credit)
-        u, base, cost = c.sum(axis=0)
+        u, base, cost, spike = c.sum(axis=0)
         net = economics(u, cost, margin, credit)
         p = float((net_b > 0).mean())
         goods = credit * u + cost
@@ -291,14 +303,44 @@ def segment_table(cyc, by, margin, credit=1.0, min_cycles=20, min_customers=5, d
         else:
             verdict = "keep" if p >= .9 else "modify"
         rows.append({**dict(zip(by, key)), "cycles": len(g), "customers": len(c), "baseline": base,
-                     "uplift": credit * u, "cost": cost, "net": net, "lift": credit * u / base,
-                     "lift_lo": np.quantile(lift_b, .1), "lift_hi": np.quantile(lift_b, .9),
+                     "uplift": credit * u, "cost": cost,
+                     "nir_lo": np.quantile(credit * b[:, 0], .05), "nir_hi": np.quantile(credit * b[:, 0], .95),
+                     "spike": credit * spike, "dip": credit * (spike - u),
+                     "dip_lo": np.quantile(credit * (b[:, 3] - b[:, 0]), .05),
+                     "dip_hi": np.quantile(credit * (b[:, 3] - b[:, 0]), .95),
+                     "efficiency": credit * u / cost if cost > 0 else np.nan, "net": net, "lift": credit * u / base,
+                     "lift_lo": np.quantile(lift_b, .05), "lift_hi": np.quantile(lift_b, .95),
                      "cost_rate": cost / base, "roi": net / cost if cost > 0 else np.nan,
                      "p_profit": p, "breakeven_margin": cost / goods if goods > 0 else np.nan,
                      "verdict": verdict})
     cols = list(by) + ["cycles", "customers", "baseline", "uplift", "cost", "net", "lift", "lift_lo",
-                       "lift_hi", "cost_rate", "roi", "p_profit", "breakeven_margin", "verdict"]
+                       "lift_hi", "nir_lo", "nir_hi", "spike", "dip", "dip_lo", "dip_hi", "efficiency", "cost_rate", "roi", "p_profit", "breakeven_margin", "verdict"]
     return pd.DataFrame(rows, columns=cols)
+
+
+def cannibalization(cyc, draws=1000):
+    """Change in the customer's other-brand purchases over the cycle, with a 90% interval.
+
+    Reported as a rate and never subtracted from NIR: when several brands are promoted
+    together the same other-brand sales appear in several cycles.
+    """
+    d = cyc[(cyc.mechanic != "none") & cyc.supported].dropna(subset=["other_baseline"])
+    c = d.groupby("customer")[["other_actual", "other_baseline"]].sum().to_numpy()
+    if len(c) < 5 or c[:, 1].sum() <= 0:
+        return None
+    b = np.random.default_rng(SEED).multinomial(len(c), np.full(len(c), 1 / len(c)), size=draws) @ c
+    r = b[:, 0] / b[:, 1] - 1
+    return c[:, 0].sum() / c[:, 1].sum() - 1, np.quantile(r, .05), np.quantile(r, .95)
+
+
+def repurchase_rate(cyc, promoted):
+    """Share of customer-brands whose weeks 2-4 reach at least 90% of expected sales."""
+    d = cyc[(cyc.mechanic != "none") == promoted]
+    d = d[d.supported].assign(after=lambda x: x.actual - x.same_week_actual,
+                              exp=lambda x: x.baseline - x.baseline_same_week)
+    g = d.groupby(["customer", "brand"])[["after", "exp"]].sum()
+    g = g[g.exp > 0]
+    return float((g.after >= .9 * g.exp).mean()) if len(g) >= 10 else np.nan
 
 
 def simulate(bundle, cyc, brand, channel, mechanic, depth, cycles, participation, margin, credit=1.0):
@@ -358,6 +400,10 @@ def main():
     full = add_baseline(df, Baseline(df, levels))
     full["baseline_same_week"] = np.maximum(Baseline(df, levels, "net1").predict(df)[0], 10.0)
     full["exp_later_disc"] = Baseline(df, levels, "later_disc").predict(df)[0]
+    other = full.dropna(subset=["tot4", "tot12"])
+    full["other_baseline"] = pd.Series(
+        Baseline(other, levels, "other4", BASE_FEATURES + ["other12"]).predict(other)[0], index=other.index)
+    full["other_actual"] = full.other4.clip(upper=full.other4.quantile(WINSOR)).where(full.other_baseline.notna())
     promo = full[(full.mechanic != "none") & full.supported]
     model = fit_uplift(candidates()[best], promo, levels, cap)
 
@@ -380,7 +426,8 @@ def main():
     cyc.loc[is_p, "pred_lift"] = model.predict(encode(cyc[is_p], UPLIFT_FEATURES, levels)) - 1
     keep = ["week_start", "customer", "brand", "channel", "mechanic", "depth", "actual", "baseline",
             "uplift", "cost", "pred_lift", "same_week_actual", "baseline_same_week", "log_baseline",
-            "month", "ramadan_days", "event_days", "promo_share_12w", "observed_weeks_last_12", "supported"]
+            "month", "ramadan_days", "event_days", "promo_share_12w", "observed_weeks_last_12", "supported",
+            "other_actual", "other_baseline"]
     cyc[keep].to_pickle(ART / "cycles.pkl")
 
     weekly = s.assign(promo_net=s.net_revenue_mad.where(s.mechanic != "none", 0.0))
@@ -388,6 +435,20 @@ def main():
         net=("net_revenue_mad", "sum"), discount=("discount_mad", "sum"),
         rows=("net_revenue_mad", "size")).reset_index()
     weekly.to_pickle(ART / "weekly.pkl")
+    # Slim tables for the data exploration tab (git-ignored; customer ids replaced by rank codes).
+    rank = s.groupby("customer_id").net_revenue_mad.sum().rank(ascending=False, method="first").astype(int)
+    eda = s.assign(customer=s.customer_id.map(rank), invoice=s.invoice_id.astype("category").cat.codes,
+                   product=s.produit.fillna(s.product_code))
+    eda[["week_start", "date", "customer", "invoice", "brand", "channel", "product", "mechanic",
+         "net_revenue_mad", "discount_mad", "quantity_packs", "free_quantity_source"]].rename(columns={
+             "net_revenue_mad": "net", "discount_mad": "discount", "quantity_packs": "packs",
+             "free_quantity_source": "free"}).to_pickle(ART / "eda.pkl")
+    ep = pd.read_csv(GOLD / "fact_promotion_episodes.csv", parse_dates=["first_active_week"])
+    ep["channel"] = ep.customer_id.map(s.groupby("customer_id").channel.first())
+    ep[["first_active_week", "brand", "channel", "promo_type", "episode_span_weeks"]].to_pickle(ART / "episodes.pkl")
+    cal = pd.read_csv(GOLD / "dim_date.csv", parse_dates=["date"])
+    cal[cal.event_names.notna() | cal.is_ramadan][["date", "event_names", "is_ramadan"]].to_pickle(ART / "calendar.pkl")
+
     with open(ART / "model.pkl", "wb") as f:
         pickle.dump({"model": model, "levels": levels, "features": UPLIFT_FEATURES, "name": best}, f)
 
