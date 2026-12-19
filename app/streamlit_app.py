@@ -18,8 +18,8 @@ for p in (str(ROOT), str(ROOT / "app")):
 import explore  # noqa: E402
 from brand import mark, shelf  # noqa: E402
 from i18n import LANGS, translator  # noqa: E402
-from src.model import (ART, LAST_WEEK, MECHANICS, cannibalization, economics, occasion_mask,  # noqa: E402
-                       repurchase_rate, segment_table, simulate, test1_baseline_table)
+from src.model import (ART, LAST_WEEK, MECHANICS, cannibalization, economics, net_of_losses, nir_parts,  # noqa: E402
+                       occasion_mask, repurchase_rate, segment_table, simulate, test1_baseline_table)
 from theme import FAMILY, THEMES, css, style_fig  # noqa: E402
 
 st.set_page_config(page_title="ArteDrink", page_icon="💧", layout="wide")
@@ -38,6 +38,11 @@ def load():
 def segments(_cyc, sig, by, margin, credit, **kw):
     """`sig` identifies the filter selection behind the unhashed `_cyc`."""
     return segment_table(_cyc, list(by), margin, credit, **kw)
+
+
+@st.cache_data(show_spinner=False)
+def test1(_cyc, _controls, sig, margin, credit):
+    return test1_baseline_table(_cyc, _controls, margin, credit)
 
 
 @st.cache_data(show_spinner=False)
@@ -246,7 +251,7 @@ with tab1:
 
         if len(good):
             r = good.iloc[0]
-            card("keep", t("scale"), seg_name(r), t("a_scale", net=mad(r.net, True), cost=mad(r.cost), p=prob(r.p_profit)))
+            card("keep", t("scale"), seg_name(r), t("a_scale", nir=mad(r.uplift, True), lo=mad(r.nir_lo, True), hi=mad(r.nir_hi, True), be=pct(r.breakeven_margin)))
         else:
             card("keep", t("scale"), "", t("a_none_scale"))
         if len(mid):
@@ -254,13 +259,13 @@ with tab1:
             alt = good[(good.brand == r.brand) & (good.channel == r.channel) & (good.mechanic != "uncoded")
                        & (good.roi > r.roi)].sort_values("roi", ascending=False)
             advice = t("a_switch", alt=t(alt.iloc[0].mechanic)) if len(alt) else t("a_tighten")
-            card("modify", t("redesign"), seg_name(r), t("a_redesign", p=prob(r.p_profit), net=mad(r.net, True),
-                 cost=mad(r.cost), be=pct(r.breakeven_margin)) + " " + advice)
+            card("modify", t("redesign"), seg_name(r), t("a_redesign", nir=mad(r.uplift, True), lo=mad(r.nir_lo, True),
+                 hi=mad(r.nir_hi, True), cost=mad(r.cost)) + " " + advice)
         else:
             card("modify", t("redesign"), "", t("a_none_redesign"))
         if len(bad):
             r = bad.iloc[0]
-            card("stop", t("stop"), seg_name(r), t("a_stop", loss=mad(-r.net), cost=mad(r.cost), lift=pct(r.lift, sign=True)))
+            card("stop", t("stop"), seg_name(r), t("a_stop", nir=mad(r.uplift, True), lo=mad(r.nir_lo, True), hi=mad(r.nir_hi, True), spike=mad(r.spike, True)))
         else:
             card("stop", t("stop"), "", t("a_none_stop"))
         st.markdown(f'<div class="ad-acts">{"".join(cards)}</div>', unsafe_allow_html=True)
@@ -307,16 +312,18 @@ with tab3:
     if T is None:
         note(t("empty"))
     else:
+        measured = cyc[(cyc.mechanic != "none") & cyc.supported]
         left, right = st.columns([3, 2], gap="medium")
         with left:
             fig = go.Figure(go.Waterfall(
-                x=[t("wf_lift"), t("wf_dip"), "NIR"], y=[T.spike, -T.dip, T.uplift], measure=["relative", "relative", "total"], width=.5,
-                text=[mad(T.spike, True), mad(-T.dip, True), mad(T.uplift, True)], textposition="outside", cliponaxis=False,
+                x=[t("wf_lift"), t("wf_dip"), t("wf_other"), "NIR"], y=[T.spike, -T.dip, T.other_loss, T.uplift],
+                measure=["relative", "relative", "relative", "total"], width=.5,
+                text=[mad(T.spike, True), mad(-T.dip, True), mad(T.other_loss, True), mad(T.uplift, True)], textposition="outside", cliponaxis=False,
                 textfont=dict(color=C["text"]), connector=dict(line=dict(color=C["neutral"], width=1)),
                 increasing=dict(marker=dict(color=C["free"])), decreasing=dict(marker=dict(color=C["stop"])),
                 totals=dict(marker=dict(color=C["accent"])), hovertemplate="%{x}: %{text}<extra></extra>"))
             style_fig(fig, C, 360, legend=False).update_layout(title_text=t("wf_t"))
-            fig.update_yaxes(title="MAD", range=[min(0, T.spike, T.uplift) * 1.2, max(T.spike, T.uplift, T.spike - T.dip, 1) * 1.18])
+            fig.update_yaxes(title="MAD", range=[min(0, T.spike, T.uplift) * 1.3, max(T.spike, T.uplift, T.spike - T.dip, 1) * 1.18])
             plot(fig, "wf")
         with right:
             lo_, hi_ = -T.dip_hi, -T.dip_lo
@@ -326,8 +333,9 @@ with tab3:
             # The unpromoted comparison ignores the mechanic filter, which would remove it.
             cards.append(kpi_card(t("repurch"), pct(repurchase_rate(cyc, True)), t("repurch_s", x=pct(repurchase_rate(scope(cycles, False), False)))))
             st.markdown(f'<div class="ad-stack">{"".join(cards)}</div>', unsafe_allow_html=True)
+            st.caption(t("later_note", x=pct(measured.later_promo.mean())))
 
-        pts = seg[seg.cycles >= 10]
+        pts = seg[seg.verdict != "insufficient"]
         if len(pts):
             fig = go.Figure()
             xmax = float(pts.cost_rate.max()) * 1.15 + .01
@@ -355,7 +363,7 @@ with tab3:
                                    yshift=np.sqrt(r.baseline / pts.baseline.max()) * 21 + 15, font=dict(color=C["text"], size=12))
             style_fig(fig, C, 480).update_layout(title_text=t("quad_t"))
             fig.update_xaxes(title=t("quad_x"), tickformat=".0%", range=[0, xmax])
-            fig.update_yaxes(title=t("quad_y"), tickformat="+.0%", range=[min(0, pts.lift.min()) - .12, pts.lift.max() * 1.15 + .1])
+            fig.update_yaxes(title=t("quad_y"), tickformat="+.0%", range=[min(0, pts.lift.min()) - .12, max(0, pts.lift.max()) * 1.15 + .1])
             plot(fig, "quad")
             st.caption(t("quad_note"))
             with st.expander(t("table_view")):
@@ -382,6 +390,20 @@ with tab3:
             with col:
                 plot(fig, f"by_{dim}")
         st.caption(t("ci_note"))
+
+        # Reference A always uses every unpromoted cycle, so no filter can empty this table.
+        t1 = test1(seg_cyc, cycles, SIG + (together,), margin, credit)
+        if len(t1):
+            st.subheader(t("t1_title"))
+            n_of = t1.stability.value_counts()
+            note(t("t1_sum", n=len(t1), h=n_of.get("holds", 0), u=n_of.get("uncertain", 0), r=n_of.get("reverses", 0)))
+            stab_color = {"holds": "keep", "uncertain": "modify", "reverses": "stop"}
+            table(
+                [t(k) for k in ("brand", "channel", "mechanic", "t1_status", "t1_base_a", "t1_base_b", "t1_top", "t1_loo")],
+                [[f"<b>{escape(str(r.brand))}</b>", escape(ch_name(r.channel)), escape(t(r.mechanic)), chip(stab_color[r.stability], t(r.stability)),
+                  f"{num(r.uplift_naive, True)} ({t(r.verdict_naive)})", f"{num(r.uplift_gbm, True)} ({t(r.verdict_gbm)})",
+                  pct(r.top_share), f"{int(r.same_without_one)} / {r.customers}"] for r in t1.itertuples()], 4)
+            st.caption(t("t1_note"))
 
 # -------------------------------------------------------- tab 4: simulator
 with tab4:
@@ -430,7 +452,9 @@ with tab4:
             h = hist[(hist.brand == s_brand) & (hist.channel == s_ch) & (hist.mechanic == s_mech)]
             if len(h) and h.iloc[0].cycles >= 10:
                 r = h.iloc[0]
-                st.caption(t("sim_hist", lift=pct(r.lift, sign=True), lo=pct(r.lift_lo, sign=True), hi=pct(r.lift_hi, sign=True), n=r.cycles))
+                st.caption(t("sim_hist", lift=pct(r.own_lift, sign=True), lo=pct(r.own_lo, sign=True), hi=pct(r.own_hi, sign=True), n=r.cycles))
+                if ok and r.verdict in ("stop", "modify"):
+                    note("⚠ " + t("sim_conflict", v=t(r.verdict)))
             grid, nets, by_month = sim_curves(bundle, cycles, s_brand, s_ch, s_mech, s_depth, args["cycles"], args["participation"],
                                               args["margin"], args["credit"], s_month or None, s_occ)
             fig = go.Figure(go.Scatter(x=grid, y=nets, mode="lines", line=dict(color=C["free"], width=2), showlegend=False,
@@ -470,9 +494,22 @@ with tab5:
     st.markdown('<div class="ad-steps">' + "".join(
         f'<div class="ad-card"><div class="n">{i}</div><h4>{escape(t(f"s{i}"))}</h4><p>{escape(t("s3b", m=best) if i == 3 else t(f"s{i}b"))}</p></div>'
         for i in range(1, 5)) + "</div>", unsafe_allow_html=True)
-    st.subheader(t("perf_t"))
-    st.markdown("- " + t("perf_base", g=pct(1 - bh["mae"] / bh["naive_mae"]), p=pct(bh["placebo_lift_pct"] / 100, 1, True))
-                + "\n- " + t("perf_better" if hb["mae"] < bench else "perf_worse", a=f"{hb['mae']:,.0f}", b=f"{bench:,.0f}"))
+    st.subheader(t("t2_title"))
+
+    def t2_row(name, mae, bias, g=None):
+        who = "" if g is None else "win" if g["lo"] > 0 else "lose" if g["hi"] < 0 else "tie"
+        return [f"<b>{escape(name)}</b>" if g is None else escape(name),
+                chip({"win": "keep", "tie": "modify", "lose": "stop"}[who], t(f"t2_{who}")) if who else "",
+                f"{mae:,.0f}", pct(bias / 100, 0, True), "" if g is None else f"{g['lo']:+,.0f} / {g['hi']:+,.0f}"]
+    t2_head = [t(k) for k in ("model", "t2_who", "t2_mae", "t2_bias", "t2_gain")]
+    st.markdown(f"**{t('t2_a', n=bh['n'])}**")
+    table(t2_head, [t2_row(t("t2_ml"), bh["mae"], bh["bias_pct"])]
+          + [t2_row(t(f"t2_{k}"), r["mae"], r["bias_pct"], r) for k, r in bh["rules"].items()], 2)
+    note(t("t2_rec_a", ml=pct(bh["bias_pct"] / 100, 0, True), med=pct(bh["rules"]["customer_median"]["bias_pct"] / 100, 0, True)))
+    st.markdown(f"**{t('t2_b', n=metrics['sizes']['n_test'])}**")
+    table(t2_head, [t2_row(t("t2_ml"), hb["mae"], hb["total_uplift_error_pct"]),
+                    t2_row(t("t2_const"), bench, ho["Constant lift (benchmark)"]["total_uplift_error_pct"], hb["vs_constant"])], 2)
+    note(t("t2_rec_b"))
     st.subheader(t("mg_t"))
     guide = [(t("mg_placebo"), pct(bh["placebo_lift_pct"] / 100, 1, True), "keep", "u_yes", "mg_placebo_b"),
              ("MAE", f"{hb['mae']:,.0f} MAD", "keep", "u_yes", "mg_mae_b"),
@@ -521,24 +558,13 @@ with tab6:
         st.caption(t("cov_note"))
     with b:
         st.subheader(t("c_t"))
+        later = cycles[(cycles.mechanic != "none") & cycles.supported].later_promo.mean()
         share = weekly.loc[weekly.mechanic == "uncoded", "discount"].sum() / weekly.discount.sum() if weekly.discount.sum() else np.nan
-        st.markdown("\n".join(f"- {t(f'c_{i}', x=pct(share)) if i == 3 else t(f'c_{i}')}" for i in range(1, 10)))
-    t1 = test1_baseline_table(seg_cyc, margin, credit)
-    if len(t1):
-        st.subheader(t("t1_title"))
-        stab_color = {"holds": "keep", "uncertain": "modify", "reverses": "stop"}
-        table(
-            [t("brand"), t("channel"), t("mechanic"), t("t1_status"), t("cycles"), t("t1_base_a"), t("t1_base_b")],
-            [[escape(str(r.brand)), escape(ch_name(r.channel)), escape(t(r.mechanic)), chip(stab_color[r.stability], t(r.stability)), r.cycles,
-              f"{pct(r.lift_naive, sign=True)} ({t(r.verdict_naive)})",
-              f"{pct(r.lift_gbm, sign=True)} ({t(r.verdict_gbm)})"] for r in t1.itertuples()],
-            4,
-        )
-        st.caption(t("t1_note"))
+        st.markdown("\n".join(f"- {t(f'c_{i}', x=pct(share)) if i == 3 else t(f'c_{i}', x=pct(later)) if i == 5 else t(f'c_{i}')}" for i in range(1, 11)))
     if T is not None:
-        raw = cyc[(cyc.mechanic != "none") & cyc.supported][["uplift", "cost"]].sum()
+        raw = nir_parts(cyc[(cyc.mechanic != "none") & cyc.supported])[["uplift", "cost", "other"]].sum()
         xs = np.arange(0, 1.01, .1)
-        fig = go.Figure(go.Scatter(x=xs, y=[economics(raw.uplift, raw.cost, margin, x) for x in xs], mode="lines+markers",
+        fig = go.Figure(go.Scatter(x=xs, y=[economics(net_of_losses(x * raw.uplift, raw.other), raw.cost, margin) for x in xs], mode="lines+markers",
                                    line=dict(color=C["free"], width=2), marker=dict(size=8), hovertemplate="%{x:.0%}: %{y:,.0f} MAD<extra></extra>"))
         style_fig(fig, C, 320, legend=False).update_layout(title_text=t("sens_t"))
         fig.update_xaxes(title=t("credit"), tickformat=".0%")

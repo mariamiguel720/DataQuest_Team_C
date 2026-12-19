@@ -2,7 +2,9 @@
 
 Unit of analysis: a *purchase cycle* = customer x brand, anchored on a week with a
 purchase, with the outcome measured over that week and the 3 following ones, so any
-post-promo dip is already netted out: NIR = promo-week lift - dip in weeks 2 to 4.
+post-promo dip is already netted out:
+NIR = promo-week lift - dip in weeks 2 to 4 - sales lost on the customer's other brands.
+Free units need no further deduction: CA_NET already excludes their list value.
 
 Stage 1  counterfactual   mu0(x): expected cycle revenue, trained on cycles whose
                           anchor week has no promotion signal, then calibrated per
@@ -11,7 +13,7 @@ Stage 1  counterfactual   mu0(x): expected cycle revenue, trained on cycles whos
 Stage 2  uplift           r(x, promo): actual / mu0 multiplier, trained on promoted
                           cycles only, weighted by mu0.
 
-Run:  python src/model.py      (reads gold only, writes artifacts/)
+Run:  python src/model.py      (reads data/prepared, see src/prepare.py; writes artifacts/)
 """
 from __future__ import annotations
 
@@ -31,7 +33,7 @@ except Exception:  # package or its OpenMP runtime missing
     XGBRegressor = None
 
 ROOT = Path(__file__).resolve().parents[1]
-GOLD = ROOT / "data" / "processed_v2" / "gold"
+GOLD = ROOT / "data" / "prepared"
 ART = ROOT / "artifacts"
 
 KEY = ["week_start", "customer_id", "brand"]
@@ -123,6 +125,13 @@ def build_cycles(s: pd.DataFrame) -> pd.DataFrame:
     df = df[df.period_within_bounds & (df.week_start <= last_anchor) & df.net4.notna()].copy()
     # Keep signed net1/net4 intact for reporting; clip(lower=0) is applied only inside Poisson targets.
     df["later_disc"] = (df.disc4 - df.disc1).clip(lower=0)
+
+    # Did another promotion follow in weeks 2 to 4? Then "after" is not a promotion-free period.
+    wk_promo = panel[KEY].merge(wk[KEY + ["mechanic"]], how="left", on=KEY)
+    wk_promo["p"] = wk_promo.mechanic.fillna("none").ne("none")
+    gp = wk_promo.groupby(["customer_id", "brand"]).p
+    wk_promo["later_promo"] = sum(gp.shift(-i, fill_value=False).astype(int) for i in range(1, HORIZON)) > 0
+    df = df.merge(wk_promo[KEY + ["later_promo"]], on=KEY)
 
     # Non-overlapping cycles: next anchor is the first purchase after the window closes.
     df["is_cycle"] = False
@@ -237,6 +246,27 @@ def fit_uplift(make, df, levels, cap):
     return make().fit(x, r, sample_weight=w / w.mean())
 
 
+def error_gain(customer, err_rule, err_ml, draws=2000):
+    """Mean error avoided by the ML model against a rule on the same cases (MAD per cycle), 90% range over customers."""
+    d = pd.DataFrame({"c": np.asarray(customer), "g": np.asarray(err_rule) - np.asarray(err_ml)})
+    c = d.groupby("c").g.agg(["sum", "size"]).to_numpy()
+    b = np.random.default_rng(SEED).multinomial(len(c), np.full(len(c), 1 / len(c)), size=draws) @ c
+    r = b[:, 0] / b[:, 1]
+    return dict(gain=float(d.g.mean()), lo=float(np.quantile(r, .05)), hi=float(np.quantile(r, .95)))
+
+
+def rule_baselines(train, test, run_rate):
+    """Fixed rules for normal sales: no learning, same past unpromoted purchases as the ML model."""
+    ctl = train[train.mechanic == "none"]
+    key, n = ["customer", "brand"], SHRINK
+    g = ctl.groupby(key).net4.agg(["sum", "size", "median"]).reset_index()
+    m = test[key].merge(g, how="left", on=key)
+    b = ctl.groupby("brand").net4.agg(["mean", "median"])
+    mean = (m["sum"].fillna(0) + n * m.brand.map(b["mean"])) / (m["size"].fillna(0) + n)
+    return {"run_rate": np.asarray(run_rate), "customer_mean": mean.to_numpy(),
+            "customer_median": m["median"].fillna(m.brand.map(b["median"])).to_numpy()}
+
+
 def evaluate(df, levels, start, end, names):
     """Train strictly before `start` with a 4-week purge; test on [start, end)."""
     purge = pd.Timestamp(start) - pd.Timedelta(weeks=HORIZON)
@@ -248,16 +278,18 @@ def evaluate(df, levels, start, end, names):
     cap = train.net4.quantile(WINSOR)
     y = pte.net4.clip(upper=cap)
     true_up = y - pte.baseline
-    out = {}
+    out, err = {}, {}
     for n in names:
         m = fit_uplift(candidates()[n], ptr, levels, cap)
         pred = m.predict(encode(pte, UPLIFT_FEATURES, levels)) * pte.baseline
-        up = pred - pte.baseline
+        up, err[n] = pred - pte.baseline, np.abs(y - pred)
         out[n] = dict(
             mae=mean_absolute_error(y, pred), rmse=mean_squared_error(y, pred) ** .5,
             r2=r2_score(y, pred), uplift_r2=r2_score(true_up, up), direction_accuracy=float(((up > 0) == (true_up > 0)).mean()),
             always_positive_accuracy=float((true_up > 0).mean()),
             total_uplift_error_pct=float((pred.sum() - y.sum()) / y.sum() * 100))
+    for n in names:
+        out[n]["vs_constant"] = error_gain(pte.customer, err["Constant lift (benchmark)"], err[n])
     ctl = test[test.mechanic == "none"]
     yc = ctl.net4.clip(upper=cap)
     naive = (ctl.rolling_mean_12.fillna(ctl.hist_mean_order).fillna(train.net1.mean())
@@ -265,7 +297,11 @@ def evaluate(df, levels, start, end, names):
     base = dict(
         mae=mean_absolute_error(yc, ctl.baseline), rmse=mean_squared_error(yc, ctl.baseline) ** .5,
         r2=r2_score(yc, ctl.baseline), naive_mae=mean_absolute_error(yc, naive),
-        placebo_lift_pct=float((yc.sum() / ctl.baseline.sum() - 1) * 100), n=int(len(ctl)))
+        placebo_lift_pct=float((yc.sum() / ctl.baseline.sum() - 1) * 100), n=int(len(ctl)),
+        bias_pct=float((ctl.baseline.sum() / yc.sum() - 1) * 100), rules={})
+    for k, p in rule_baselines(train, ctl, naive).items():
+        base["rules"][k] = dict(mae=mean_absolute_error(yc, p), bias_pct=float((p.sum() / yc.sum() - 1) * 100),
+                                **error_gain(ctl.customer, np.abs(yc - p), np.abs(yc - ctl.baseline)))
     return out, base, dict(n_train=int(len(ptr)), n_test=int(len(pte)))
 
 
@@ -279,90 +315,110 @@ def economics(uplift, cost, margin, credit=1.0):
     return margin * (credit * uplift + cost) - cost
 
 
+def nir_parts(d):
+    """Own-brand uplift and change in the customer's other brands, per cycle."""
+    return d.assign(other=(d.other_actual - d.other_baseline).fillna(0.0),
+                    spike=d.same_week_actual - d.baseline_same_week)
+
+
+def net_of_losses(own, other):
+    """NIR: own-brand uplift minus sales lost on other brands. Gains on other brands are never credited."""
+    return own + np.minimum(other, 0.0)
+
+
+def verdict_of(lo, hi):
+    """Extend when the whole 90% NIR range is above zero, End when it is all below, Modify otherwise."""
+    return "keep" if lo > 0 else "stop" if hi < 0 else "modify"
+
+
 def segment_table(cyc, by, margin, credit=1.0, min_cycles=20, min_customers=5, draws=1000):
-    """Lift, cost, net impact and verdict per segment, with a customer-cluster bootstrap."""
-    d = cyc[(cyc.mechanic != "none") & cyc.supported]
+    """NIR, cost, hypothetical net impact and verdict per segment, with a customer-cluster bootstrap.
+
+    The verdict uses NIR only. The margin feeds the hypothetical net impact and payback probability.
+    """
+    d = nir_parts(cyc[(cyc.mechanic != "none") & cyc.supported])
     rows = []
     for key, g in d.groupby(by, observed=True):
         key = key if isinstance(key, tuple) else (key,)
-        c = g.assign(spike=g.same_week_actual - g.baseline_same_week).groupby("customer")[
-            ["uplift", "baseline", "cost", "spike"]].sum().to_numpy()
+        c = g.groupby("customer")[["uplift", "baseline", "cost", "spike", "other"]].sum().to_numpy()
         rng = np.random.default_rng(SEED)
-        weights = rng.multinomial(len(c), np.full(len(c), 1 / len(c)), size=draws)
-        b = weights @ c
-        lift_b = credit * b[:, 0] / np.maximum(b[:, 1], 1e-9)
-        net_b = economics(b[:, 0], b[:, 2], margin, credit)
-        u, base, cost, spike = c.sum(axis=0)
-        net = economics(u, cost, margin, credit)
-        p = float((net_b > 0).mean())
-        goods = credit * u + cost
-        if len(g) < min_cycles or len(c) < min_customers:
-            verdict = "insufficient"
-        elif net <= 0:
-            verdict = "stop"
-        else:
-            verdict = "keep" if p >= .9 else "modify"
+        b = rng.multinomial(len(c), np.full(len(c), 1 / len(c)), size=draws) @ c
+        own_b, base_b = credit * b[:, 0], np.maximum(b[:, 1], 1e-9)
+        nir_b = net_of_losses(own_b, b[:, 4])
+        u, base, cost, spike, other = c.sum(axis=0)
+        own = credit * u
+        nir = float(net_of_losses(own, other))
+        net = economics(nir, cost, margin)
+        q = lambda x: np.quantile(x, [.05, .95])  # noqa: E731
+        (lo, hi), (dip_lo, dip_hi) = q(nir_b), q(credit * (b[:, 3] - b[:, 0]))
+        (lift_lo, lift_hi), (own_lo, own_hi) = q(nir_b / base_b), q(own_b / base_b)
+        enough = len(g) >= min_cycles and len(c) >= min_customers
         rows.append({**dict(zip(by, key)), "cycles": len(g), "customers": len(c), "baseline": base,
-                     "uplift": credit * u, "cost": cost,
-                     "nir_lo": np.quantile(credit * b[:, 0], .05), "nir_hi": np.quantile(credit * b[:, 0], .95),
-                     "spike": credit * spike, "dip": credit * (spike - u),
-                     "dip_lo": np.quantile(credit * (b[:, 3] - b[:, 0]), .05),
-                     "dip_hi": np.quantile(credit * (b[:, 3] - b[:, 0]), .95),
-                     "efficiency": credit * u / cost if cost > 0 else np.nan, "net": net, "lift": credit * u / base,
-                     "lift_lo": np.quantile(lift_b, .05), "lift_hi": np.quantile(lift_b, .95),
+                     "uplift": nir, "own": own, "other_loss": nir - own, "cost": cost, "nir_lo": lo, "nir_hi": hi,
+                     "spike": credit * spike, "dip": credit * (spike - u), "dip_lo": dip_lo, "dip_hi": dip_hi,
+                     "efficiency": nir / cost if cost > 0 else np.nan, "net": net,
+                     "lift": nir / base, "lift_lo": lift_lo, "lift_hi": lift_hi,
+                     "own_lift": own / base, "own_lo": own_lo, "own_hi": own_hi,
                      "cost_rate": cost / base, "roi": net / cost if cost > 0 else np.nan,
-                     "p_profit": p, "breakeven_margin": cost / goods if goods > 0 else np.nan,
-                     "verdict": verdict})
-    cols = list(by) + ["cycles", "customers", "baseline", "uplift", "cost", "net", "lift", "lift_lo",
-                       "lift_hi", "nir_lo", "nir_hi", "spike", "dip", "dip_lo", "dip_hi", "efficiency", "cost_rate", "roi", "p_profit", "breakeven_margin", "verdict"]
+                     "p_profit": float((economics(nir_b, b[:, 2], margin) > 0).mean()),
+                     # No margin below 100% can pay back an offer that loses revenue.
+                     "breakeven_margin": cost / (nir + cost) if nir > 0 else np.nan,
+                     "verdict": verdict_of(lo, hi) if enough else "insufficient"})
+    cols = list(by) + ["cycles", "customers", "baseline", "uplift", "own", "other_loss", "cost", "net", "lift", "lift_lo",
+                       "lift_hi", "own_lift", "own_lo", "own_hi", "nir_lo", "nir_hi", "spike", "dip", "dip_lo", "dip_hi",
+                       "efficiency", "cost_rate", "roi", "p_profit", "breakeven_margin", "verdict"]
     return pd.DataFrame(rows, columns=cols)
 
 
-def test1_baseline_table(cyc, margin, credit=1.0, min_cycles=20, min_customers=5):
-    """Test 1: compare verdicts under a simple control-mean baseline vs. calibrated Poisson GBM."""
-    ctl = cyc[(cyc.mechanic == "none") & (cyc.actual >= 0)]
-    if ctl.empty:
+def test1_baseline_table(cyc, controls, margin, credit=1.0):
+    """Test 1: the same KPI (NIR in MAD) and verdict under two references for normal sales.
+
+    A = the customer's plain average cycle without promotion (no season, no recent pace); B = the ML baseline.
+    `controls` holds the unpromoted cycles of the whole portfolio, so filters never change reference A.
+    Also reports how much the verdict depends on single customers.
+    """
+    by = ["brand", "channel", "mechanic"]
+    ctl = controls[(controls.mechanic == "none") & (controls.actual >= 0)]
+    d = cyc[(cyc.mechanic != "none") & cyc.supported]
+    if ctl.empty or d.empty:
         return pd.DataFrame()
-    brand_mean = ctl.groupby("brand")["actual"].mean().to_dict()
-    global_mean = float(ctl["actual"].mean())
-    cb = ctl.groupby(["customer", "brand"])["actual"].agg(s="sum", n="size").reset_index()
-    cb["b_prior"] = cb["brand"].map(brand_mean).fillna(global_mean)
-    cb["base_naive"] = np.maximum((cb["s"] + SHRINK * cb["b_prior"]) / (cb["n"] + SHRINK), 20.0)
+    brand_mean = ctl.groupby("brand").actual.mean()
+    cb = ctl.groupby(["customer", "brand"]).actual.agg(s="sum", n="size").reset_index()
+    cb["base_naive"] = np.maximum((cb.s + SHRINK * cb.brand.map(brand_mean)) / (cb.n + SHRINK), 20.0)
+    d = d.merge(cb[["customer", "brand", "base_naive"]], on=["customer", "brand"], how="left")
+    d["base_naive"] = d.base_naive.fillna(d.brand.map(brand_mean)).fillna(float(ctl.actual.mean()))
+    d_naive = d.assign(baseline=d.base_naive, uplift=d.actual - d.base_naive)
 
-    d = cyc[(cyc.mechanic != "none") & cyc.supported].merge(
-        cb[["customer", "brand", "base_naive"]], on=["customer", "brand"], how="left"
-    )
-    if d.empty:
-        return pd.DataFrame()
-    d["base_naive"] = d["base_naive"].fillna(d["brand"].map(brand_mean)).fillna(global_mean)
-    d_naive = d.assign(baseline=d["base_naive"], uplift=d["actual"] - d["base_naive"])
+    show = ["cycles", "customers", "uplift", "nir_lo", "nir_hi", "verdict"]
+    m = segment_table(d_naive, by, margin, credit)[by + show[2:]].merge(
+        segment_table(d, by, margin, credit)[by + show], on=by, suffixes=("_naive", "_gbm"))
+    m = m[m.verdict_gbm != "insufficient"].copy()
+    if m.empty:
+        return m
 
-    seg_a = segment_table(d_naive, ["brand", "channel", "mechanic"], margin, credit,
-                          min_cycles=min_cycles, min_customers=min_customers)
-    seg_b = segment_table(d, ["brand", "channel", "mechanic"], margin, credit,
-                          min_cycles=min_cycles, min_customers=min_customers)
-    m = seg_a[["brand", "channel", "mechanic", "cycles", "lift", "net", "verdict"]].merge(
-        seg_b[["brand", "channel", "mechanic", "lift", "net", "verdict"]],
-        on=["brand", "channel", "mechanic"], suffixes=("_naive", "_gbm"),
-    )
-    m = m[(m.verdict_naive != "insufficient") & (m.verdict_gbm != "insufficient")].copy()
-
-    def _stab(r):
-        if r.verdict_naive == r.verdict_gbm and r.verdict_gbm in ("keep", "stop"):
+    def stability(r):
+        if r.verdict_naive == r.verdict_gbm:
             return "holds"
-        if {r.verdict_naive, r.verdict_gbm} == {"keep", "stop"} or (r.lift_naive * r.lift_gbm < 0):
-            return "reverses"
-        return "uncertain"
+        return "reverses" if {r.verdict_naive, r.verdict_gbm} == {"keep", "stop"} else "uncertain"
 
-    m["stability"] = m.apply(_stab, axis=1)
-    return m.sort_values(["stability", "net_gbm"], ascending=[True, False]).reset_index(drop=True)
+    def dependence(r):
+        g = d[(d.brand == r.brand) & (d.channel == r.channel) & (d.mechanic == r.mechanic)]
+        own = g.groupby("customer").uplift.sum()
+        loo = [segment_table(g[g.customer != c], by, margin, credit, 1, 1, 500).verdict.iloc[0] for c in own.index]
+        return pd.Series({"top_share": own.max() / own.sum() if own.sum() > 0 else np.nan,
+                          "same_without_one": sum(v == r.verdict_gbm for v in loo)})
+
+    m["stability"] = m.apply(stability, axis=1)
+    m = m.join(m.apply(dependence, axis=1))
+    rank = {"keep": 0, "modify": 1, "stop": 2}
+    return m.assign(o=m.verdict_gbm.map(rank)).sort_values(["o", "uplift_gbm"], ascending=[True, False]).drop(columns="o").reset_index(drop=True)
 
 
 def cannibalization(cyc, draws=1000):
     """Change in the customer's other-brand purchases over the cycle, with a 90% interval.
 
-    Reported as a rate and never subtracted from NIR: when several brands are promoted
-    together the same other-brand sales appear in several cycles.
+    Losses are subtracted from NIR. When several brands are promoted together, the same loss can
+    count in more than one promotion, so verdicts per promotion are cautious and do not add up to the total.
     """
     d = cyc[(cyc.mechanic != "none") & cyc.supported].dropna(subset=["other_baseline"])
     c = d.groupby("customer")[["other_actual", "other_baseline"]].sum().to_numpy()
@@ -467,7 +523,7 @@ def main():
         # Outcomes of fold-test anchors must also close before the hold-out starts.
         end = min(b, TEST_START - pd.Timedelta(weeks=HORIZON))
         folds.append(evaluate(df, levels, a, end, names)[0])
-    cv = {n: {k: float(np.mean([f[n][k] for f in folds])) for k in folds[0][n]} for n in names}
+    cv = {n: {k: float(np.mean([f[n][k] for f in folds])) for k in folds[0][n] if k != "vs_constant"} for n in names}
     ml_names = [n for n in names if "benchmark" not in n]
     best = min(ml_names, key=lambda n: cv[n]["mae"])
 
@@ -507,7 +563,7 @@ def main():
     keep = ["week_start", "customer", "brand", "channel", "mechanic", "depth", "actual", "baseline",
             "uplift", "cost", "pred_lift", "same_week_actual", "baseline_same_week", "log_baseline",
             "month", "ramadan_days", "event_days", "promo_share_12w", "observed_weeks_last_12", "supported",
-            "other_actual", "other_baseline"]
+            "other_actual", "other_baseline", "later_promo"]
     keep += [c for c in HISTORY if c not in keep]  # lets the simulator re-score the baseline by season
     cyc[keep].to_pickle(ART / "cycles.pkl")
 

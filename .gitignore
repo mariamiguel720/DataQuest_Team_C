@@ -12,3 +12,7 @@ venv/
 
 # Local tooling
 .claude/
+
+# Rebuilt locally from the supplied data; never submitted
+data/prepared/
+submission/
