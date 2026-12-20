@@ -6,14 +6,21 @@ A Streamlit platform for one Sales Manager question:
 
 Available in English, Portuguese, French and Arabic. The ArteDrink mark is a concept drawn by the team.
 
-## Launch it with the supplied data
+## Launch it
 
-The raw data is confidential and is not part of the submission. From this folder, with Python 3.11 to 3.13:
+With Python 3.11 to 3.13, from this folder. The trained model and the results are included, so the app opens straight away:
 
 ```bash
 pip install -r requirements.txt
-python run.py --data "PATH/TO/SUPPLIED/data"
 streamlit run app/streamlit_app.py
+```
+
+## Rebuild everything from the supplied data
+
+The raw data is confidential and is not in this repository. Point `run.py` to the supplied folder, then launch the app as above:
+
+```bash
+python run.py --data "PATH/TO/SUPPLIED/data"
 ```
 
 `run.py` does four steps, in about a minute. Each one can also be run alone:
@@ -29,8 +36,6 @@ To check the installation: `python -m unittest discover -s tests -v`
 
 On macOS, XGBoost needs OpenMP (`brew install libomp`). Without XGBoost, training falls back to scikit-learn models and the simulator's numbers change slightly.
 
-To build the submission file without any data: `python src/package.py`.
-
 ## Structure
 
 ```
@@ -39,7 +44,6 @@ src/prepare.py         supplied files to clean tables
 src/audit.py           checks against the supplied files and the invoices
 src/model.py           training, rule baselines, both tests, decision and simulation logic
 src/sizes.py           the same model by bottle size
-src/package.py         builds the submission zip without data
 src/eda.py             descriptive calculations shared by the app and the EDA notebook
 app/streamlit_app.py   summary, data exploration, performance and Test 1, simulator, model and Test 2, method
 app/explore.py         data exploration tab
@@ -47,12 +51,13 @@ app/i18n.py            EN / PT / FR / AR strings
 app/theme.py, brand.py themes, chart styling, ArteDrink concept mark
 notebooks/             01_data_overview and 02_exploratory_analysis, see below
 tests/                 automated checks, including the app in four languages
-artifacts/             trained model and precomputed results (rebuilt by model.py)
+artifacts/             trained model and precomputed results (rebuilt by run.py)
+presentation/          final slides (PDF) and KPI dictionary
 ```
 
 ## Notebooks
 
-Both are saved with their results, so they can be read without running them. They show customer sales, so `src/package.py` leaves them out of the submission file. Running them also needs `pip install jupyter matplotlib`.
+Both are saved with their results, so they can be read without running them. They show customer sales, so keep this repository private. Running them also needs `pip install jupyter matplotlib`.
 
 1. `01_data_overview.ipynb`: what each original file contains and what to watch out for. Needs the supplied data and step 1 above.
 2. `02_exploratory_analysis.ipynb`: the EDA. What the data says and how it shaped the model. Needs only `artifacts/`.

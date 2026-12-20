@@ -15,12 +15,6 @@ S = {
         "Chacune est évaluée en chiffre d'affaires incrémental net (MAD), par rapport aux achats des mêmes clients sans promotion.",
         "يُقيَّم كل عرض بصافي الإيرادات الإضافية (بالدرهم) مقارنة بما يشتريه العملاء أنفسهم بدون عرض.",
     ),
-    "language": (
-        "Language",
-        "Língua",
-        "Langue",
-        "اللغة",
-    ),
     "theme": (
         "Theme",
         "Tema",
@@ -38,12 +32,6 @@ S = {
         "Claro",
         "Clair",
         "فاتح",
-    ),
-    "filters": (
-        "Filters",
-        "Filtros",
-        "Filtres",
-        "عوامل التصفية",
     ),
     "brand": (
         "Brand",

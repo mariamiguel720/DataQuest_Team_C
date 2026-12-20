@@ -16,3 +16,6 @@ venv/
 # Rebuilt locally from the supplied data; never submitted
 data/prepared/
 submission/
+
+# Old files kept only on this computer
+arquivo/
