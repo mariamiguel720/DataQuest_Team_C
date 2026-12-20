@@ -73,16 +73,24 @@ def sticky(widget, label, *args, key, default, **kw):
     return store[key]
 
 
+def always_one(widget_key):
+    """Clicking the option already chosen would clear it, so a double click would undo the change. Keep the last one."""
+    last = st.session_state.setdefault("_last", {})
+    if st.session_state[widget_key] is None:
+        st.session_state[widget_key] = last.get(widget_key)
+    last[widget_key] = st.session_state[widget_key]
+
+
 # ------------------------------------------------------------------ top bar
 with st.container(key="adtop"):
     c_logo, c_lang, c_mode = st.columns([6, 2.2, 1.7])
     with c_lang:
         lang = st.segmented_control("Language · Idioma · Langue · اللغة", list(LANGS), default="EN", key="lang",
-                                    label_visibility="collapsed") or "EN"
+                                    label_visibility="collapsed", on_change=always_one, args=("lang",)) or "EN"
     t = translator(lang)
     with c_mode:
         mode = sticky(st.segmented_control, t("theme"), ["light", "dark"], default="light", key="mode", format_func=t,
-                      label_visibility="collapsed") or "light"
+                      label_visibility="collapsed", on_change=always_one, args=(f"mode_{lang}",)) or "light"
     c_logo.markdown(f'<div class="ad-brand">{mark(THEMES[mode]["primary"], THEMES[mode]["bg"])}<div><b>ArteDrink</b>'
                     f'<span>{escape(t("platform"))}</span></div></div>', unsafe_allow_html=True)
 C, RTL = THEMES[mode], lang == "AR"
@@ -107,7 +115,7 @@ with st.container(key="adbar"):
         f_channel = sticky(st.multiselect, t("channel"), CHANNELS, placeholder=t("all"), format_func=ch_name, key="f_channel", default=[])
     with b3:
         together = sticky(st.segmented_control, t("view"), ["view_sep", "view_all"], default="view_sep", key="view",
-                          format_func=t, help=t("view_help")) == "view_all"
+                          format_func=t, help=t("view_help"), on_change=always_one, args=(f"view_{lang}",)) == "view_all"
     with b4:
         f_mech = sticky(st.multiselect, t("mechanic"), MECHANICS, placeholder=t("all"), format_func=t, key="f_mech", default=[])
     with b5:

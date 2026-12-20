@@ -184,6 +184,19 @@ class App(unittest.TestCase):
             with self.subTest(lang):
                 self.run_app(lang=lang)
 
+    def test_clicking_the_chosen_option_again_keeps_it(self):
+        """A second click on PT or on dark used to clear the choice and go back to English or light."""
+        from streamlit.testing.v1 import AppTest
+        a = AppTest.from_file(str(ROOT / "app" / "streamlit_app.py"), default_timeout=120).run()
+        for key, value in (("lang", "PT"), ("mode_PT", "dark"), ("view_PT", "view_all")):
+            for click in ([value], []):
+                for g in a.button_group:  # the test tool expects lists, also for single choices
+                    if isinstance(g.value, str):
+                        g.set_value([g.value])
+                a.button_group(key=key).set_value(click).run()
+            self.assertFalse(a.exception)
+            self.assertEqual(a.session_state[key], value)
+
     def test_changing_the_channel_changes_the_decision(self):
         """The live demo: same brand and offer, one different selection."""
         pick = dict(f_brand_EN=["SLV"], f_mech_EN=["free_article"])
