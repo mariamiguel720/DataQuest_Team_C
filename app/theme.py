@@ -27,7 +27,8 @@ def css(t: dict, rtl: bool) -> str:
 .stApp summary, [data-testid="stWidgetLabel"] * {{ color:{t['text']}; }}
 [data-testid="stCaptionContainer"] {{ opacity:1; }}
 [data-testid="stCaptionContainer"] p {{ color:{t['muted']}; }}
-[data-testid="stMainBlockContainer"] {{ padding-top:1.4rem; max-width:1360px; direction:{direction}; text-align:{align}; }}
+/* Online, Streamlit lays its own bar (Share, edit) over the top 60px and takes the clicks there. */
+[data-testid="stMainBlockContainer"] {{ padding-top:4.75rem; max-width:1360px; direction:{direction}; text-align:{align}; }}
 [data-testid="stPlotlyChart"], [data-testid="stSlider"] [data-baseweb="slider"] {{ direction:ltr; }}
 [data-testid="stPlotlyChart"] {{ background:{t['card']}; border:1px solid {t['border']}; border-radius:12px; padding:8px; }}
 [data-testid="stTooltipIcon"] svg, .stTooltipIcon svg, [data-testid="stTooltipHoverTarget"] svg {{ stroke:{t['muted']} !important; }}
