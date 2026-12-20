@@ -18,8 +18,8 @@ for p in (str(ROOT), str(ROOT / "app")):
 import explore  # noqa: E402
 from brand import mark, shelf  # noqa: E402
 from i18n import LANGS, translator  # noqa: E402
-from src.model import (ART, LAST_WEEK, MECHANICS, cannibalization, economics, net_of_losses, nir_parts,  # noqa: E402
-                       occasion_mask, repurchase_rates, segment_table, simulate_brands, test1_baseline_table, test1_season_table)
+from src.model import (ART, LAST_WEEK, MECHANICS, cannibalization, cannibalization_by_brand, economics,  # noqa: E402
+                       lifecycle, net_of_losses, nir_parts, occasion_mask, repurchase_rates, segment_table, simulate_brands, test1_baseline_table, test1_season_table)
 from src.sizes import size_name  # noqa: E402
 from theme import FAMILY, THEMES, css, style_fig  # noqa: E402
 
@@ -364,6 +364,44 @@ with tab3:
             cards.append(kpi_card(t("repurch"), pct(rep), t("repurch_s", x=pct(rep_none))))
             st.markdown(f'<div class="ad-stack">{"".join(cards)}</div>', unsafe_allow_html=True)
             st.caption(t("later_note", x=pct(measured.later_promo.mean())))
+
+        left, right = st.columns(2, gap="medium")
+        with left:
+            life = lifecycle(cyc)
+            x, weeks = np.arange(len(life)), [f"−{-w}" if w < 0 else str(w) for w in life.week]
+            first = int((life.week == 1).argmax())
+            fig = go.Figure()
+            fig.add_vrect(x0=first - .4, x1=first + .4, fillcolor=C["accent"], opacity=.12, line_width=0, layer="below")
+            fig.add_scatter(x=x, y=life.expected, mode="lines+markers", name=t("life_exp"),
+                            line=dict(color=C["neutral"], width=2, dash="dash"), marker=dict(size=8, symbol="diamond"),
+                            hovertemplate="%{y:,.0f} MAD")
+            fig.add_scatter(x=x, y=life.actual, mode="lines+markers", name=t("life_act"),
+                            line=dict(color=C["primary"], width=2), marker=dict(size=8), hovertemplate="%{y:,.0f} MAD")
+            for y, pos in ((life.actual[first], 14), (life.expected[first], -16)):
+                fig.add_annotation(x=first, y=y, text=f"{y:,.0f}", showarrow=False, yshift=pos, font=dict(color=C["text"], size=12))
+            style_fig(fig, C, 400).update_layout(title_text=t("life_t"), hovermode="x unified")
+            fig.update_xaxes(title=t("life_x"), tickvals=x, ticktext=weeks, range=[-.5, len(x) - .5], zeroline=False)
+            fig.update_yaxes(title="MAD", range=[min(0, life.actual.min()) * 1.2, life[["actual", "expected"]].max().max() * 1.2])
+            plot(fig, "life")
+            st.caption(t("life_n"))
+        with right:
+            cb = cannibalization_by_brand(cyc)
+            if len(cb):
+                cb = cb.iloc[::-1]  # largest loss on top
+                fig = go.Figure(go.Bar(
+                    x=cb.change, y=[f"{r.brand}  {mad(r.mad, True)}" for r in cb.itertuples()], orientation="h", width=.5,
+                    marker=dict(color=[C["stop"] if r.hi < 0 else C["free"] if r.lo > 0 else C["neutral"] for r in cb.itertuples()], cornerradius=4),
+                    customdata=np.column_stack([cb.lo, cb.hi, cb.cycles]),
+                    error_x=dict(type="data", symmetric=False, array=cb.hi - cb.change, arrayminus=cb.change - cb.lo,
+                                 color=C["text"], thickness=1.5, width=4),
+                    hovertemplate="<b>%{y}</b><br>%{x:+.1%} (%{customdata[0]:+.0%} / %{customdata[1]:+.0%})<br>" + t("cycles") + ": %{customdata[2]}<extra></extra>"))
+                style_fig(fig, C, 400, legend=False).update_layout(title_text=t("cb_t"))
+                fig.update_xaxes(title=t("cb_x"), tickformat="+.0%", nticks=6, tickangle=0)
+                plot(fig, "cannib_brand")
+                w = cb.iloc[-1]
+                if w.mad < 0:
+                    st.caption(t("cb_clear" if w.hi < 0 else "cb_open", b=w.brand, x=mad(-w.mad), lo=pct(w.lo, 1, True), hi=pct(w.hi, 1, True)))
+                st.caption(t("cb_n"))
 
         pts = seg[seg.verdict != "insufficient"]
         if len(pts):

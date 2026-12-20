@@ -86,6 +86,18 @@ class Results(unittest.TestCase):
         np.testing.assert_allclose(t.spike - t.dip + t.other_loss, t.uplift)
         self.assertTrue((t.nir_lo <= t.nir_hi).all())
 
+    def test_weekly_chart_adds_up_to_the_value(self):
+        d = self.cyc[(self.cyc.mechanic != "none") & self.cyc.supported]
+        w = m.lifecycle(self.cyc)
+        gain = (w.actual - w.expected)[w.week > 0] * len(d)
+        np.testing.assert_allclose(gain.sum(), d.uplift.sum())
+
+    def test_other_brands_split_adds_up_to_the_total(self):
+        d = self.cyc[(self.cyc.mechanic != "none") & self.cyc.supported]
+        split = m.cannibalization_by_brand(self.cyc, min_cycles=1)
+        d = d[d.brand.isin(split.brand)]
+        np.testing.assert_allclose(split.mad.sum(), (d.other_actual - d.other_baseline).sum())
+
     def test_margin_never_changes_a_decision(self):
         a, b = (m.segment_table(self.cyc, BY, x).verdict.tolist() for x in (.1, .6))
         self.assertEqual(a, b)

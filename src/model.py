@@ -47,6 +47,8 @@ MIN_CONTROLS = 8                              # non-promo anchor weeks needed to
 SHRINK = 5                                    # pseudo-observations in the customer-brand factor
 SEASON_WEEKS = 6                              # same season = launch within 6 weeks, whatever the year
 MIN_SEASON_REFS = 3                           # same-season unpromoted cycles needed to check one promotion
+BEFORE = {f"week_m{k}": k for k in range(4, 0, -1)}   # sales 4 to 1 weeks before the launch
+AFTER = {f"week_{k + 1}": k for k in range(1, HORIZON)}  # sales in weeks 2 to 4
 MECHANICS = ["pct_article", "pct_basket", "free_article", "free_basket", "uncoded"]
 
 HISTORY = [
@@ -95,8 +97,12 @@ def build_cycles(s: pd.DataFrame, feats: pd.DataFrame | None = None) -> pd.DataF
     g = panel.groupby(["customer_id", "brand"])
     for src, dst in [("net1", "net4"), ("disc1", "disc4")]:
         panel[dst] = sum(g[src].shift(-i) for i in range(HORIZON))
+    for c, k in BEFORE.items():  # empty before the customer's first purchase of the brand
+        panel[c] = g.net1.shift(k)
+    for c, k in AFTER.items():
+        panel[c] = g.net1.shift(-k)
     df = wk.merge(feats[KEY + [c for c in HISTORY if c in feats] + ["period_within_bounds"]], on=KEY)
-    df = df.merge(panel[KEY + ["net4", "disc4"]], on=KEY)
+    df = df.merge(panel[KEY + ["net4", "disc4", *BEFORE, *AFTER]], on=KEY)
 
     # The same customer's purchases of the other brands, for the cannibalization check.
     tot = s.groupby(["customer_id", "week_start"]).net_revenue_mad.sum().unstack(fill_value=0.0)
@@ -485,6 +491,30 @@ def cannibalization(cyc, draws=1000):
     return c[:, 0].sum() / c[:, 1].sum() - 1, np.quantile(r, .05), np.quantile(r, .95)
 
 
+def cannibalization_by_brand(cyc, min_cycles=20):
+    """The same change, split by the promoted brand: a total near zero can hide a loss in one of them."""
+    rows = []
+    for b, g in cyc[(cyc.mechanic != "none") & cyc.supported].dropna(subset=["other_baseline"]).groupby("brand"):
+        r = cannibalization(g) if len(g) >= min_cycles else None
+        if r:
+            rows.append(dict(brand=b, cycles=len(g), change=r[0], lo=r[1], hi=r[2],
+                             mad=float((g.other_actual - g.other_baseline).sum())))
+    return pd.DataFrame(rows, columns=["brand", "cycles", "change", "lo", "hi", "mad"]).sort_values("mad", ignore_index=True)
+
+
+def lifecycle(cyc):
+    """Average weekly sales per measured promotion, before and during the cycle, with expected sales for weeks 1 to 4.
+
+    The launch week always has a purchase, so it is compared with a normal purchase week, not with the weeks before.
+    """
+    d = cyc[(cyc.mechanic != "none") & cyc.supported]
+    later = (d.baseline - d.baseline_same_week).mean() / len(AFTER)
+    return pd.DataFrame({
+        "week": [*(-k for k in BEFORE.values()), 1, *(k + 1 for k in AFTER.values())],
+        "actual": [*d[list(BEFORE)].mean(), d.same_week_actual.mean(), *d[list(AFTER)].mean()],
+        "expected": [np.nan] * len(BEFORE) + [d.baseline_same_week.mean()] + [later] * len(AFTER)})
+
+
 def repurchase_rates(promoted, unpromoted, draws=400):
     """Share of customer-brands whose weeks 2-4 reach at least 90% of expected sales: (promoted, unpromoted).
 
@@ -635,13 +665,17 @@ def measure(df, levels, best):
     # The largest orders count only up to the cap, so their cost is scaled by the same proportion.
     cyc["cost"] *= np.where(cyc.net4 > cap, cap / cyc.net4.where(cyc.net4 > cap, cap), 1.0)
     cyc["same_week_actual"] = cyc.net1.clip(upper=df.net1.quantile(WINSOR))
+    cyc[list(BEFORE)] = cyc[list(BEFORE)].clip(upper=df.net1.quantile(WINSOR))
+    # Weeks 2 to 4 take the same cap as the cycle, so they add up to the totals shown in the app.
+    gap = (cyc.actual - cyc.same_week_actual - cyc[list(AFTER)].sum(axis=1)) / len(AFTER)
+    cyc[list(AFTER)] = cyc[list(AFTER)].add(gap, axis=0)
     is_p = cyc.mechanic != "none"
     cyc["pred_lift"] = np.nan
     cyc.loc[is_p, "pred_lift"] = model.predict(encode(cyc[is_p], UPLIFT_FEATURES, levels)) - 1
     keep = ["week_start", "customer", "brand", "channel", "mechanic", "depth", "actual", "baseline",
             "uplift", "cost", "pred_lift", "same_week_actual", "baseline_same_week", "log_baseline",
             "month", "ramadan_days", "event_days", "promo_share_12w", "observed_weeks_last_12", "supported",
-            "other_actual", "other_baseline", "later_promo"]
+            "other_actual", "other_baseline", "later_promo", *BEFORE, *AFTER]
     keep += [c for c in HISTORY if c not in keep]  # lets the simulator re-score the baseline by season
     bundle = {"model": model, "mu0": mu0, "levels": levels, "features": UPLIFT_FEATURES, "name": best}
     return cyc[keep], bundle, promo, cap
