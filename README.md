@@ -17,7 +17,7 @@ streamlit run app/streamlit_app.py
 
 ## Rebuild everything from the supplied data
 
-The raw data is confidential and is not in this repository. Point `run.py` to the supplied folder, then launch the app as above:
+The original data files are confidential and are not in this repository. `artifacts/` has the processed sales that the app needs, with customer and invoice codes replaced by numbers. Point `run.py` to the supplied folder, then launch the app as above:
 
 ```bash
 python run.py --data "PATH/TO/SUPPLIED/data"
@@ -57,7 +57,7 @@ presentation/          final slides (PDF) and KPI dictionary
 
 ## Notebooks
 
-Both are saved with their results, so they can be read without running them. They show customer sales, so keep this repository private. Running them also needs `pip install jupyter matplotlib`.
+Both are saved with their results, so they can be read without running them. They show results only, not the rows of the original tables. Running them also needs `pip install jupyter matplotlib`.
 
 1. `01_data_overview.ipynb`: what each original file contains and what to watch out for. Needs the supplied data and step 1 above.
 2. `02_exploratory_analysis.ipynb`: the EDA. What the data says and how it shaped the model. Needs only `artifacts/`.

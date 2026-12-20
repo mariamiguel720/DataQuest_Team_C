@@ -19,3 +19,6 @@ submission/
 
 # Old files kept only on this computer
 arquivo/
+
+# Internal report, not part of the submission
+docs/
